@@ -29,11 +29,11 @@ flowchart LR
   A --> S
 ```
 
-Streamlit and FastAPI use the same Python pipeline and storage conventions. In queue mode each submits directly to Celery. Streamlit also has a standalone mode for the sample and small local uploads. The sample runs inside the UI. The API requires the queue stack for ingestion. User sessions do not share a conversation.
+Streamlit and FastAPI use the same Python pipeline and storage conventions. In queue mode each submits directly to Celery. Streamlit also has a standalone mode for the sample and small local uploads. The sample follows the same processing path as an upload in either mode. The API requires the queue stack for ingestion. User sessions do not share a conversation.
 
 ## Run locally
 
-Use Python 3.11 and install Tesseract with English data for OCR. No provider key is needed for the sample.
+Use Python 3.11, Streamlit 1.68 or newer and install Tesseract with English data for OCR. No provider key is needed for the sample.
 
 ```bash
 python -m venv .venv
@@ -54,14 +54,19 @@ docker compose stop
 
 The smoke client needs Python and httpx. On machines using a private TLS trust chain, pass `--secret id=ca,src=/etc/ssl/certs/ca-certificates.crt` to docker build with the appropriate trusted certificate bundle. The build does not retain that mount.
 
-## Walkthrough
+## Streamlit walkthrough
 
-1. Select **Try Sample Document**. Ask “What is the fixed fee?” and check the compensation passage for $84,200.00. Offline answers contain excerpts. Source chips identify retrieved passages, not verified support for every statement.
-2. Choose **Extract → contract → Extract fields**. Inspect the fee and original evidence. UI page labels start at one. Raw evidence offsets start at zero. Text blocks, slides and spreadsheet row groups are logical pages.
-3. In **Review**, inspect original values, correct fields and record a named approval, rejection or pending decision. The original record stays in history. Rejected records block comparison. Approved corrections replace comparison values while original evidence remains visible.
-4. For three-way matching, save each column below as a separate TXT file with one `Field: value` pair per line. Omit blank cells. Upload each file, refresh processing status in queue mode and extract with the corresponding type. Select the three records under **Compare**. Inspect quantity and total discrepancies and download the JSON report.
-5. Upload a corrected invoice using the same filename. Open **History**, choose an earlier revision and compare with the latest. Whitespace-only differences are ignored. Compare before and after amounts alongside source pages.
-6. Inspect **Evaluation** for timing, limits, token counts, estimated charges and the historical evaluation. A missing cost means usage or pricing was unavailable.
+Start in **Documents**. On a phone, use the top-left control to open the sidebar. Choose **Active document** to switch files. The session keeps separate results for each revision. Reloading the browser starts a new anonymous workspace.
+
+[Documents on desktop](docs/screenshots/documents.png) · [Phone layout](docs/screenshots/mobile.png) · [Three-way comparison](docs/screenshots/compare.png)
+
+1. Choose **Open sample agreement** or upload a document and select **Process document**. The default limit is 25 MB. **Supported formats** lists the configured extensions. In queue mode use **Refresh processing status** until the file is ready. A failed revision leaves the previous completed version available.
+2. In **Ask**, enter “What is the fixed fee?” for the sample. Open **Page 6** and verify the $84,200.00 fee in the compensation passage. The app labels local excerpts and generated answers separately. Retrieved pages can contain unrelated material. The interface counts pages from one. Raw evidence uses zero-based offsets. Text blocks, slides and spreadsheet row groups have logical page numbers.
+3. In **Extract**, select **Contract** and choose **Extract fields**. Inspect **Source evidence** or download the JSON. A dash indicates a missing or invalid value. The other checks search for specific clauses and scan retrieved amounts for anomalies.
+4. In **Review**, check the original fields, enter corrections and save a named decision. Approval requires an identifier by default. The sample lacks one, so leave the review pending unless you can verify the missing value. Rejected records block comparison. Approved corrections replace comparison values while preserving the original evidence.
+5. For a three-way match, save each column below as a separate TXT file with one `Field: value` pair per line. Upload each file and extract its fields using **Order**, **Invoice** or **Receipt**. In **Compare**, select all three records. Check the two discrepancies, search the selected documents and download the findings.
+6. Upload an invoice with quantity 12 and total 420 using the same filename. In **History**, select the earlier revision and choose **Compare with latest**. Inspect changed fields and sections alongside their source pages.
+7. **Evaluation** separates saved benchmarks from **System activity**. Timing and failure counts cover the configured store across workspaces. Provider tokens and estimated costs appear only when recorded. Open **Pipeline** to inspect model and retrieval settings.
 
 | Field | order.txt | invoice.txt | receipt.txt |
 | --- | --- | --- | --- |
@@ -70,12 +75,12 @@ The smoke client needs Python and httpx. On machines using a private TLS trust c
 | Vendor | Cedar Tools | Cedar Tools | Cedar Tools |
 | Item | Hammer | Hammer | Hammer |
 | Quantity | 12 | 14 | 12 |
-| Unit Price | 35 | 35 | |
+| Unit Price | 35 | 35 | 35 |
 | Currency | USD | USD | USD |
-| Total | 420 | 490 | |
-| Tax | 0 | 0 | |
+| Total | 420 | 490 | 420 |
+| Tax | 0 | 0 | 0 |
 | Issued | 2026-03-01 | 2026-03-03 | 2026-03-02 |
-| Payment Terms | Net 30 | Net 30 | |
+| Payment Terms | Net 30 | Net 30 | Net 30 |
 
 ![Structured contract extraction](docs/screenshots/extraction.png)
 

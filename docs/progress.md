@@ -55,3 +55,11 @@ Both official images and application containers started after correcting source 
 scripts/check_models.py adds opt-in, synthetic-only probes. Each persists provider, exact model, task, attempt outcomes, usage when supplied and latency. The legacy Gemma free endpoint passed the text fixture. The Nemotron free endpoint remained unavailable. The additional failure attribution test brings the full suite to 51 passed.
 
 The final rebuilt Compose stack passed scripts/smoke.py. A second disposable API test verified a 401 without the workspace capability, failed state on unreadable input, successful PNG OCR with “West sales 83 units” and the correct filename and page, and removal from the active index.
+
+## Streamlit workspace
+
+The frontend audit found duplicate upload controls, eight tabs executing on each interaction and shared answers across question, extraction and anomaly views. Streamlit and FastAPI both call the Python services directly. The redesign keeps that boundary and the FastAPI routes unchanged. Native Streamlit components replace injected styling. The active page runs on its own, and session results use the indexed revision ID.
+
+The pre-redesign suite passed 51 tests. The updated suite passed 58 with Ruff and the historical report checksum intact. A regression test caught a stale document picker after a second upload. Browser testing also caught a dropped comparison selection. Both fixes were verified with successive file selections. AppTest covers invalid uploads, outages, local excerpts, editable prompts, anomalies, approval and rejection, corrections, history, saved reports and metrics. Hosted calls in UI tests use simulated HTTP responses.
+
+Chromium checks covered the desktop workflows and a 390-pixel Documents view. The downloaded three-way report included all three records and both discrepancies. Streamlit AppTest also ran the new UI source in the existing Compose environment against Redis, Celery and Chroma. A PDF and a PNG were searchable, an identical upload reused its job and a blank file reached failed status. The FastAPI smoke client passed. The frontend validation reused the existing image and did not deploy or rebuild it.

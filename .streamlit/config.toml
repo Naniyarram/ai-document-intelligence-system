@@ -1,10 +1,21 @@
 [theme]
-base = "dark"
-primaryColor = "#4F6EF7"
-backgroundColor = "#0C0E14"
-secondaryBackgroundColor = "#111318"
-textColor = "#C8D0E8"
-font = "sans serif"
+base = "light"
+primaryColor = "#12605B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F6F7"
+textColor = "#192E3B"
+borderColor = "#D7E1E4"
+showSidebarBorder = true
+headingFontSizes = ["2rem", "1.5rem", "1.2rem"]
+baseRadius = "0.6rem"
+
+[theme.sidebar]
+backgroundColor = "#F4F8F8"
+secondaryBackgroundColor = "#FFFFFF"
 
 [server]
 headless = true
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
