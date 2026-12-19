@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
   pull_request:
@@ -31,9 +32,75 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
+        pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
         pip install -r requirements.txt
         pip install pytest
     - name: Run tests
       env:
         OPENROUTER_API_KEY: 'sk-or-test-placeholder'
       run: pytest tests/ -v --tb=short
+
+  container:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: docker compose config -q && docker build -t document-platform:dev .
+      - run: |
+          pip install httpx
+          docker compose up -d --no-build
+          python -m scripts.smoke
+      - uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: document-platform:dev
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Save verified image for manual deployment
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: docker save document-platform:dev | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        with:
+          name: verified-image
+          path: image.tar.gz
+          retention-days: 1
+
+  deploy:
+    needs: container
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: azure-production
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-image
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Roll out existing Container Apps
+        env:
+          REGISTRY: ${{ vars.ACR_NAME }}
+          GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          API: ${{ vars.API_APP }}
+          WORKER: ${{ vars.WORKER_APP }}
+          UI: ${{ vars.UI_APP }}
+        run: |
+          set -euo pipefail
+          docker load -i image.tar.gz
+          az acr login --name "$REGISTRY"
+          host=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
+          image="$host/document-platform:$GITHUB_SHA"
+          docker tag document-platform:dev "$image"
+          docker push "$image"
+          for app in "$WORKER" "$API" "$UI"; do
+            az containerapp update --resource-group "$GROUP" --name "$app" --image "$image" --output none
+          done

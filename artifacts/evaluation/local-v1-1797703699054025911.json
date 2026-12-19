@@ -1,0 +1,225 @@
+{
+  "extraction": {
+    "precision": 1.0,
+    "recall": 0.9,
+    "f1": 0.9473684210526315,
+    "invalid_rate": 0.0
+  },
+  "schema": 1,
+  "dataset": "23fd5ab7b26d1e83a573f2742cb84082271319077afeaf64021370dd3b289d15",
+  "model": "local-fallback",
+  "provider": "local",
+  "embedding": "LocalHashEmbeddingModel/384",
+  "reranker": null,
+  "fusion": "legacy",
+  "k": 3,
+  "chunk": [
+    400,
+    60
+  ],
+  "candidates": [
+    15,
+    15
+  ],
+  "versions": {
+    "chromadb": "1.5.9",
+    "rank-bm25": "0.2.2",
+    "pymupdf": "2.3"
+  },
+  "latency_ms": 21.953709375026165,
+  "metrics": {
+    "abstention_accuracy": 0.75,
+    "citation_precision": 0.2857142857142857,
+    "faithfulness_token_support": 1.0,
+    "mrr": 0.7619047619047619,
+    "ndcg_at_k": 0.7580819423403898,
+    "recall_at_k": 0.7857142857142857,
+    "relevance_f1": 0.22437641723356008
+  },
+  "results": [
+    {
+      "case": "text",
+      "ranked": [
+        "terms",
+        "order",
+        "invoice"
+      ],
+      "answer": "\u2022 The payment deadline is thirty days after delivery.",
+      "metrics": {
+        "abstention_accuracy": 1,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 1.0,
+        "relevance_f1": 0.6666666666666666,
+        "citation_precision": 0.3333333333333333,
+        "faithfulness_token_support": 1.0
+      },
+      "latency_ms": 37.33626899997944,
+      "citations": [
+        "terms",
+        "order",
+        "invoice"
+      ]
+    },
+    {
+      "case": "identifier",
+      "ranked": [
+        "invoice",
+        "order",
+        "table"
+      ],
+      "answer": "\u2022 Invoice INV-782 from Cedar Tools bills 14 hammers.",
+      "metrics": {
+        "abstention_accuracy": 1,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 1.0,
+        "relevance_f1": 0.4,
+        "citation_precision": 0.3333333333333333,
+        "faithfulness_token_support": 1.0
+      },
+      "latency_ms": 18.373853999946732,
+      "citations": [
+        "invoice",
+        "order",
+        "table"
+      ]
+    },
+    {
+      "case": "table",
+      "ranked": [
+        "terms",
+        "order",
+        "invoice"
+      ],
+      "answer": "The document does not provide enough information to answer this.",
+      "metrics": {
+        "abstention_accuracy": 0,
+        "recall_at_k": 0.0,
+        "mrr": 0,
+        "ndcg_at_k": 0.0,
+        "relevance_f1": 0.0,
+        "citation_precision": 0.0
+      },
+      "latency_ms": 13.905260999990787,
+      "citations": [
+        "terms",
+        "order",
+        "invoice"
+      ]
+    },
+    {
+      "case": "scan",
+      "ranked": [
+        "scan",
+        "terms",
+        "order"
+      ],
+      "answer": "\u2022 Delivery receipt DR-902 lists 12 hammers.\n\u2022 The payment deadline is thirty days after delivery.",
+      "metrics": {
+        "abstention_accuracy": 1,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 1.0,
+        "relevance_f1": 0.14285714285714285,
+        "citation_precision": 0.3333333333333333,
+        "faithfulness_token_support": 1.0
+      },
+      "latency_ms": 19.67299400007505,
+      "citations": [
+        "scan",
+        "terms",
+        "order"
+      ]
+    },
+    {
+      "case": "chart",
+      "ranked": [
+        "chart",
+        "table",
+        "order"
+      ],
+      "answer": "The document does not provide enough information to answer this.",
+      "metrics": {
+        "abstention_accuracy": 0,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 1.0,
+        "relevance_f1": 0.0,
+        "citation_precision": 0.3333333333333333
+      },
+      "latency_ms": 14.608890000090469,
+      "citations": [
+        "chart",
+        "table",
+        "order"
+      ]
+    },
+    {
+      "case": "multi",
+      "ranked": [
+        "table",
+        "scan",
+        "invoice"
+      ],
+      "answer": "\u2022 Invoice INV-782 from Cedar Tools bills 14 hammers.\n\u2022 Delivery receipt DR-902 lists 12 hammers.",
+      "metrics": {
+        "abstention_accuracy": 1,
+        "recall_at_k": 0.5,
+        "mrr": 0.3333333333333333,
+        "ndcg_at_k": 0.3065735963827292,
+        "relevance_f1": 0.25,
+        "citation_precision": 0.3333333333333333,
+        "faithfulness_token_support": 1.0
+      },
+      "latency_ms": 10.29353700005231,
+      "citations": [
+        "table",
+        "scan",
+        "invoice"
+      ]
+    },
+    {
+      "case": "absent",
+      "ranked": [
+        "terms",
+        "order",
+        "invoice"
+      ],
+      "answer": "The document does not provide enough information to answer this.",
+      "metrics": {
+        "abstention_accuracy": 1
+      },
+      "latency_ms": 10.824481000099695,
+      "citations": [
+        "terms",
+        "order",
+        "invoice"
+      ]
+    },
+    {
+      "case": "citation",
+      "ranked": [
+        "order",
+        "scan",
+        "invoice"
+      ],
+      "answer": "\u2022 Purchase order PO-714 from Cedar Tools requests 12 hammers.\n\u2022 Invoice INV-782 from Cedar Tools bills 14 hammers.\n\u2022 Delivery receipt DR-902 lists 12 hammers.",
+      "metrics": {
+        "abstention_accuracy": 1,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 1.0,
+        "relevance_f1": 0.1111111111111111,
+        "citation_precision": 0.3333333333333333,
+        "faithfulness_token_support": 1.0
+      },
+      "latency_ms": 50.614388999974835,
+      "citations": [
+        "order",
+        "scan",
+        "invoice"
+      ]
+    }
+  ]
+}

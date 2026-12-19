@@ -18,7 +18,7 @@ sentence-transformers>=2.7.0
 torchvision                     # Required by transformers image processing (Streamlit file watcher bug)
 
 # Retrieval
-chromadb>=0.4.24
+chromadb==1.5.9
 rank-bm25>=0.2.2                # BM25 sparse keyword retrieval
 
 # UI & Presentation
@@ -35,3 +35,7 @@ loguru>=0.7.0                   # Clean logging
 tqdm>=4.66.0                    # Progress bars
 pandas>=2.0.0                   # Data handling
 numpy>=1.24.0
+
+python-multipart>=0.0.20
+pydantic>=2.7
+celery[redis]>=5.4,<6

@@ -15,7 +15,6 @@ warnings.filterwarnings("ignore")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import streamlit as st
-import tempfile
 import html as _html
 from pathlib import Path
 
@@ -139,6 +138,8 @@ SAMPLE_QUESTIONS = [
 # ── Session State ─────────────────────────────────────────────────────────────
 
 def _init():
+    from uuid import uuid4
+    st.session_state.setdefault("workspace", uuid4().hex)
     defaults = {
         "pipeline":             None,
         "pipeline_initialized": False,
@@ -158,8 +159,8 @@ def _pipeline():
                 from pipeline import DocumentPipeline
                 st.session_state.pipeline = DocumentPipeline()
                 st.session_state.pipeline_initialized = True
-            except Exception as exc:
-                st.error(f"Pipeline init failed: {exc}")
+            except Exception:
+                st.error("Pipeline init failed. Check configuration and storage.")
                 return None
     return st.session_state.pipeline
 
@@ -204,7 +205,7 @@ def _load_sample():
         # Reconstruct indexed_documents entry from ChromaDB collection size.
         pipe.indexed_documents[SAMPLE_DOC_NAME] = {
             "filename":            SAMPLE_DOC_NAME,
-            "total_pages":         1,
+            "total_pages":         len({c.page_number for c in rebuilt}),
             "visual_pages":        0,
             "table_pages":         0,
             "total_chunks":        len(rebuilt),
@@ -229,10 +230,10 @@ def _load_sample():
             )
             bar.empty()
             info.empty()
-        except Exception as exc:
+        except Exception:
             bar.empty()
             info.empty()
-            st.error(f"Failed to index sample: {exc}")
+            st.error("Failed to index sample. Check configuration and storage.")
             return
 
     st.session_state.active_doc   = SAMPLE_DOC_NAME
@@ -244,6 +245,7 @@ def _load_sample():
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
 def render_sidebar():
+    from src.providers import provider
     from config import Config
 
     with st.sidebar:
@@ -253,6 +255,10 @@ def render_sidebar():
 
         # Sidebar document uploader and list
         pipe = _pipeline()
+
+        if os.getenv("REDIS_URL"):
+            from ui.workflows import job_status
+            job_status(pipe)
 
         # Upload
         st.markdown("**Upload a document**")
@@ -292,8 +298,12 @@ def render_sidebar():
                             pipe.reset_conversation()
                             st.rerun()
                     with c2:
-                        if st.button("✕", key=f"rm_{name}", help="Remove from index"):
-                            pipe.remove_document(name)
+                        if st.button("✕", key=f"rm_{name}", help="Remove from session"):
+                            # Removing a version from this session must not destroy history.
+                            pipe.indexed_documents.pop(name, None)
+                            pipe.all_chunks.pop(name, None)
+                            pipe.collection_ids.pop(name, None)
+                            st.session_state.get("records", {}).pop(name, None)
                             if st.session_state.active_doc == name:
                                 st.session_state.active_doc   = None
                                 st.session_state.chat_history = []
@@ -308,10 +318,11 @@ def render_sidebar():
         st.divider()
 
         with st.expander("Configuration", expanded=False):
-            st.caption(f"**Backend:** `{Config.get_backend_name()}`")
-            st.caption(f"**LLM:** `{_clean_model_name(Config.get_llm_model())}`")
-            st.caption(f"**VLM:** `{_clean_model_name(Config.get_vlm_model())}`")
-            st.caption(f"**Embedder:** `{Config.EMBEDDING_MODEL}`")
+            st.caption(f"**Backend:** `{provider().name}`")
+            st.caption(f"**LLM:** `{_clean_model_name(provider().model)}`")
+            st.caption(f"**VLM:** `{_clean_model_name(provider(True).model)}`")
+            if pipe and pipe._embedder:
+                st.caption(f"**Embedder:** `{type(pipe.embedder.model).__name__}`")
             st.caption(f"**Chunk size:** {Config.CHUNK_SIZE} tokens")
             st.caption(f"**Active doc:** `{st.session_state.active_doc or 'None'}`")
 
@@ -321,9 +332,9 @@ def _render_pipeline_status():
     Show real runtime stats when a document is active.
     When idle, show grey indicators and status ('idle' / 'ready').
     """
-    from config import Config
     pipe      = _pipeline()
-    api_ready = bool(Config.get_api_key())
+    from src.providers import provider
+    api_ready = provider().enabled and bool(provider().key)
     active    = st.session_state.active_doc
     doc_info  = pipe.indexed_documents.get(active, {}) if (pipe and active) else {}
     last_ret  = _last_assistant_msg()
@@ -347,16 +358,16 @@ def _render_pipeline_status():
         vecs      = doc_info.get("indexed_chunks", chunks)
         time_sec  = doc_info.get("processing_time_sec")
         time_str  = f" · {time_sec}s" if isinstance(time_sec, (int, float)) else ""
-        llm_model = _clean_model_name(Config.get_llm_model()).split("/")[-1]
-        ret_val   = f"top {ret_stats['total_candidates']} reranked" if ret_stats.get("total_candidates") else "top-k 5 · reranked"
+        llm_model = _clean_model_name(provider().model).split("/")[-1]
+        ret_val   = f"top {ret_stats['total_candidates']} selected" if ret_stats.get("total_candidates") else "awaiting query"
 
         stages = [
             ("Ingestion", f"{pages} pages{time_str}"),
             ("VLM", f"{vlm_pages} scanned pages"),
             ("Chunker", f"{chunks} chunks"),
-            ("Embedder", f"{vecs} vecs · 384d"),
+            ("Embedder", f"{vecs} vecs"),
             ("Retriever", ret_val),
-            ("LLM", llm_model),
+            ("LLM", llm_model if api_ready else "local excerpts"),
         ]
         for name, val in stages:
             st.caption(f"● **{name}** `{val}`")
@@ -375,9 +386,16 @@ def _do_index(uploaded):
         st.error(f"Unsupported format: {suffix}")
         return
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(uploaded.getbuffer())
-        tmp_path = tmp.name
+    from src import jobs
+    try:
+        jobs.validate_file(name, uploaded.getvalue())
+        if os.getenv("REDIS_URL"):
+            job = jobs.submit(st.session_state.workspace, name, uploaded.getvalue())
+            st.session_state.setdefault("pending", []).append(job["id"])
+            st.rerun()
+    except Exception:
+        st.error("Invalid file or queue unavailable.")
+        return
 
     bar  = st.progress(0, text="Starting...")
     info = st.empty()
@@ -389,7 +407,29 @@ def _do_index(uploaded):
     pipe.progress_callback = _progress
 
     try:
-        result = pipe.index(file_path=tmp_path, original_filename=name)
+        scope = st.session_state.workspace
+        job, created = jobs.register(scope, name, uploaded.getvalue())
+        if created:
+            try:
+                job = jobs.process(jobs.root(scope), job, pipe)
+            except Exception:
+                jobs.save(jobs.root(scope) / (job["id"] + ".json"), dict(job, state="failed"))
+                raise
+        if job["state"] != "completed":
+            st.info("This upload is already processing.")
+            return
+        name = job["filename"]
+        result = job["summary"]
+        uid = job["id"]
+        chunks = pipe.all_chunks.pop(uid, None) or pipe._rebuild_chunks_from_chroma(uid)
+        pipe.indexed_documents.pop(uid, None)
+        for chunk in chunks:
+            chunk.source_file = name
+            chunk.metadata["source_file"] = name
+        pipe.all_chunks[name] = chunks
+        pipe.indexed_documents[name] = result
+        pipe.collection_ids[name] = uid
+        st.session_state.get("records", {}).pop(name, None)
         st.session_state.active_doc   = name
         st.session_state.chat_history = []
         pipe.reset_conversation()
@@ -401,17 +441,12 @@ def _do_index(uploaded):
             f"{result['total_chunks']} chunks · "
             f"{result['processing_time_sec']}s"
         )
-    except Exception as exc:
+    except Exception:
         bar.empty()
         info.empty()
-        st.error(f"Indexing failed: {exc}")
-        import traceback
-        st.code(traceback.format_exc())
+        st.error("Indexing failed. Check document format and OCR availability.")
     finally:
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        pipe.progress_callback = lambda *_: None
 
 
 # ── Main Content ──────────────────────────────────────────────────────────────
@@ -424,19 +459,34 @@ def render_main():
     # Active document banner — minimal, not decorative.
     st.caption(f"Active document: `{st.session_state.active_doc}`")
 
-    tab_qa, tab_extract, tab_anomaly, tab_pipeline, tab_eval = st.tabs([
-        "Q&A", "Extract", "Anomaly", "Pipeline", "Evaluation",
+    tab_qa, tab_extract, tab_anomaly, tab_pipeline, tab_eval, tab_compare, tab_review, tab_history = st.tabs([
+        "Q&A", "Extract", "Anomaly", "Pipeline", "Evaluation", "Compare", "Review", "History",
     ])
 
     with tab_qa:
         render_qa()
     with tab_extract:
+        from ui.workflows import structured
+        structured(_pipeline(), st.session_state.active_doc)
         render_extract()
+    with tab_history:
+        from ui.workflows import version_history
+        version_history(_pipeline(), st.session_state.active_doc)
+    with tab_review:
+        from ui.workflows import review
+        review(_pipeline(), st.session_state.active_doc)
+    with tab_compare:
+        from ui.workflows import comparison
+        comparison(_pipeline())
     with tab_anomaly:
         render_anomaly()
     with tab_pipeline:
         render_pipeline()
     with tab_eval:
+        from src.telemetry import summary
+        st.subheader("Operational metrics")
+        st.caption("Last 2,000 events per process file. Blank cost means unknown pricing or usage.")
+        st.dataframe(summary())
         render_evaluation()
 
 
@@ -451,8 +501,8 @@ def _welcome():
     st.markdown("## AI Document Intelligence")
     st.markdown(
         "Multimodal RAG pipeline: multi-format ingestion → VLM layout OCR → "
-        "semantic chunking → 384d vector embedding → BM25 + dense retrieval → "
-        "cross-encoder reranking → grounded LLM generation with citations."
+        "semantic chunking → vector embedding → BM25 + dense retrieval → "
+        "optional reranking → answers with source references."
     )
     st.divider()
 
@@ -481,8 +531,8 @@ def _welcome():
     with col_upload:
         st.markdown("#### Upload custom document")
         st.caption(
-            "PDF, DOCX, XLSX, CSV, TXT, PNG, JPG (up to 50 MB). "
-            "Scanned pages and images processed by Qwen2.5-VL-7B."
+            "PDF, DOCX, XLSX, CSV, TXT, PNG, JPG (size limit shown below). "
+            "Scanned pages and images use local OCR or approved vision."
         )
         uploaded_main = st.file_uploader(
             "Upload document",
@@ -507,21 +557,21 @@ def _welcome():
         st.markdown("**Ingestion & VLM**")
         st.caption(
             "Parses multi-format files. "
-            "Scanned pages and embedded images are routed to Qwen2.5-VL-7B "
+            "Scanned pages and embedded images can use OCR or an approved vision model "
             "for layout-aware transcription before chunking."
         )
     with c2:
         st.markdown("**Hybrid Retrieval**")
         st.caption(
-            "Parallel BM25 sparse index and all-MiniLM-L6-v2 dense vector index. "
-            "Candidates are merged, deduplicated, and scored by a "
-            "ms-marco-MiniLM-L-6-v2 cross-encoder reranker."
+            "BM25 lexical search and Chroma vector search. "
+            "Candidates are merged and deduplicated before optional "
+            "cross-encoder reranking."
         )
     with c3:
         st.markdown("**Grounded Generation**")
         st.caption(
-            "Llama-3.3-70B / Gemma-4 generation strictly bound to retrieved context. "
-            "Requires page and section citations with 10-turn conversation memory."
+            "Review retrieved sources alongside the answer. "
+            "Offline mode shows matching excerpts."
         )
 
 
@@ -548,11 +598,11 @@ def render_qa():
         for msg in st.session_state.chat_history:
             if msg["role"] == "user":
                 st.markdown("<div class='meta-heading'>QUESTION</div>", unsafe_allow_html=True)
-                st.markdown(msg["content"])
+                st.text(msg["content"])
             else:
                 st.markdown("<div class='meta-heading'>ANSWER</div>", unsafe_allow_html=True)
                 clean_body = _clean_answer_text(msg["content"])
-                st.markdown(clean_body)
+                st.text(clean_body)
                 _render_response_metadata(msg)
                 st.divider()
 
@@ -659,7 +709,7 @@ def _format_citation_label(s: dict, multi_file: bool = False) -> str:
     page = s.get("page", "?")
     section = (s.get("section") or "").strip()
 
-    page_str = f"p.{page}" if page != "?" else "p.?"
+    page_str = f"p.{page + 1}" if isinstance(page, int) else "p.?"
 
     sec_str = ""
     if section:
@@ -696,6 +746,9 @@ def _render_response_metadata(msg: dict):
     indexed_docs = pipe.get_document_list() if pipe else []
     multi_file = len(indexed_docs) > 1
 
+    if msg.get("model"):
+        st.caption(f"Answer source · {msg['model']}")
+
     # 1. SOURCES
     if sources:
         st.markdown("<div class='meta-heading'>SOURCES</div>", unsafe_allow_html=True)
@@ -715,9 +768,9 @@ def _render_response_metadata(msg: dict):
     # 2. RETRIEVAL EVIDENCE
     num_candidates = retrieval_stats.get("total_candidates") or len(sources)
     if num_candidates:
-        retrieval_text = f"{num_candidates} passages retrieved · cross-encoder reranked"
+        retrieval_text = f"{num_candidates} passages retrieved"
     elif sources:
-        retrieval_text = f"{len(sources)} passages retrieved · cross-encoder reranked"
+        retrieval_text = f"{len(sources)} passages retrieved"
     else:
         retrieval_text = None
 
@@ -780,7 +833,7 @@ def render_extract():
         st.divider()
         st.markdown("<div class='meta-heading'>ANSWER</div>", unsafe_allow_html=True)
         clean_body = _clean_answer_text(last["content"])
-        st.markdown(clean_body)
+        st.text(clean_body)
         _render_response_metadata(last)
 
         ents = last.get("entities") or {}
@@ -818,7 +871,7 @@ def render_anomaly():
         st.divider()
         st.markdown("<div class='meta-heading'>ANSWER</div>", unsafe_allow_html=True)
         clean_body = _clean_answer_text(last["content"])
-        st.markdown(clean_body)
+        st.text(clean_body)
         _render_response_metadata(last)
 
         anomalies = last.get("anomalies") or []
@@ -870,31 +923,31 @@ def render_pipeline():
          if doc_info.get("total_pages") else None,
          "#4F6EF7"),
         ("02", "VLM Processing",
-         "Qwen2.5-VL-7B via OpenRouter "
+         "Optional vision or Tesseract "
          "— extracts text from scans, charts, diagrams, embedded tables",
          None,
          "#8B5CF6"),
         ("03", "Semantic Chunking",
          "LangChain RecursiveCharacterTextSplitter "
-         "— 400-token chunks, 60-token overlap, tables kept atomic",
+         "— configurable character budget and overlap, tables kept atomic",
          f"{doc_info['total_chunks']} chunks"
          if doc_info.get("total_chunks") else None,
          "#06B6D4"),
         ("04", "Embedding & Indexing",
-         "all-MiniLM-L6-v2 → 384-dim vectors "
-         "→ ChromaDB PersistentClient (local, survives restarts)",
+         "Sentence Transformers or hash vectors "
+         "→ ChromaDB",
          f"{doc_info['indexed_chunks']} vectors"
          if doc_info.get("indexed_chunks") else None,
          "#10B981"),
         ("05", "Hybrid Retrieval",
          "BM25 (keyword) + dense (semantic) "
-         "→ merged → cross-encoder/ms-marco-MiniLM-L-6-v2 reranker",
-         (f"top {ret['total_candidates']} reranked  "
+         "→ merged → optional cross-encoder/ms-marco-MiniLM-L-6-v2 reranker",
+         (f"top {ret['total_candidates']} selected  "
           f"(BM25 {ret.get('bm25_count', 0)} + dense {ret.get('dense_count', 0)})")
          if ret.get("total_candidates") else None,
          "#F59E0B"),
         ("06", "LLM Generation",
-         "Llama-3.3-70B-Instruct via OpenRouter "
+         "Approved text provider or local excerpts "
          "— context-only system prompt, 10-turn conversation memory",
          None,
          "#EF4444"),
@@ -938,7 +991,7 @@ def render_pipeline():
         c1, c2, c3 = st.columns(3)
         c1.metric("BM25 candidates",  ret.get("bm25_count",       0))
         c2.metric("Dense candidates", ret.get("dense_count",       0))
-        c3.metric("Final (reranked)", ret.get("total_candidates",  0))
+        c3.metric("Final passages", ret.get("total_candidates",  0))
 
 
 # ── Evaluation Tab ────────────────────────────────────────────────────────────
@@ -967,8 +1020,8 @@ def render_evaluation():
 
     try:
         report = json.loads(artifact.read_text(encoding="utf-8"))
-    except Exception as exc:
-        st.error(f"Could not load evaluation artifact: {exc}")
+    except Exception:
+        st.error("Could not load evaluation artifact. Check configuration and storage.")
         return
 
     ts     = report.get("evaluation_timestamp", "—")
@@ -1129,16 +1182,15 @@ def render_evaluation():
 def main():
     _init()
 
-    from config import Config
-    if not Config.get_api_key() or Config.get_api_key() in (
-        "hf_your_token_here", "sk-or-your-key-here", ""
-    ):
-        st.warning(
-            "**No API key configured.** "
-            "Add `HF_API_KEY` or `OPENROUTER_API_KEY` to your `.env` file "
-            "to enable LLM generation and VLM processing."
-        )
-
+    from src.providers import provider
+    from config import _get_int
+    text, vision = provider(), provider(True)
+    if not text.enabled or not text.key:
+        st.info("Local excerpts mode. External answer generation is unavailable or disabled.")
+    if text.enabled or vision.enabled:
+        st.warning("External processing enabled. Upload only data approved for these providers.")
+    st.caption(f"Text · {text.model} | Vision · {vision.model} · "
+               f"{_get_int('VISION_PAGE_LIMIT', 5, minimum=0) if vision.enabled else 0} remote pages per file maximum")
     render_sidebar()
     render_main()
 
