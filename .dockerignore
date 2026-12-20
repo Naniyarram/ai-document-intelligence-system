@@ -8,3 +8,11 @@ data/uploads/
 .git/
 .DS_Store
 *.log
+data/store/
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.ruff_cache/
+docs/
+*.md
+.github/

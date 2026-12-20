@@ -167,37 +167,10 @@ class Config:
             return cls.DEFAULT_OR_VLM
         return cls.DEFAULT_HF_VLM
 
-    @classmethod
-    def get_llm_fallback_models(cls) -> list[str]:
-        """Return a short ordered list of alternative LLMs for retries."""
-        if cls.get_backend_name() == "OpenRouter":
-            return [
-                cls.DEFAULT_OR_LLM,
-                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-                "openrouter/free",
-            ]
-        return [
-            cls.DEFAULT_HF_LLM,
-            "google/gemma-2-9b-it",
-            "mistralai/Mistral-7B-Instruct-v0.3",
-        ]
-
-    @classmethod
-    def get_vlm_fallback_models(cls) -> list[str]:
-        """Return a short ordered list of alternative VLMs for retries."""
-        if cls.get_backend_name() == "OpenRouter":
-            return [
-                cls.DEFAULT_OR_VLM,
-            ]
-        return [
-            cls.DEFAULT_HF_VLM,
-            "meta-llama/Llama-3.2-11B-Vision-Instruct",
-        ]
-
     # App
     SUPPORTED_FORMATS: list = [
-        "pdf", "docx", "doc", "txt",
-        "xlsx", "xls", "csv",
+        "pdf", "docx", "txt",
+        "xlsx", "csv",
         "png", "jpg", "jpeg", "pptx"
     ]
 
@@ -222,11 +195,8 @@ class Config:
     @classmethod
     def debug(cls):
         """Print current config — masks the API key."""
-        key    = cls.get_api_key()
-        masked = f"{key[:10]}...{key[-4:]}" if len(key) > 14 else ("SET" if key else "NOT SET")
         print(f"  Backend      : {cls.get_backend_name()}")
         print(f"  Base URL     : {cls.get_base_url()}")
-        print(f"  API Key      : {masked}")
         print(f"  LLM_MODEL    : {cls.get_llm_model()}")
         print(f"  VLM_MODEL    : {cls.get_vlm_model()}")
         print(f"  EMBEDDING    : {cls.EMBEDDING_MODEL}")
