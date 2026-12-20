@@ -7,62 +7,84 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install ruff
+        python -m pip install ruff
     - name: Lint with ruff
       run: ruff check . --select E,F,W --ignore E501
 
   test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-        pip install -r requirements.txt
-        pip install pytest
+        python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+        python -m pip install -r requirements.txt pytest
+        python -m pip check
     - name: Run tests
       env:
-        OPENROUTER_API_KEY: 'sk-or-test-placeholder'
-      run: pytest tests/ -v --tb=short
+        ALLOW_EXTERNAL_TEXT: 'false'
+        ALLOW_EXTERNAL_VISION: 'false'
+      run: python -m pytest tests/ -v --tb=short
 
   container:
     needs: [lint, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - run: docker compose config -q && docker build -t document-platform:dev .
       - run: |
-          pip install httpx
+          python -m pip install httpx
           docker compose up -d --no-build
           python -m scripts.smoke
-      - uses: aquasecurity/trivy-action@0.33.1
+      - name: Install verified Trivy binary from GitHub Releases
+        env:
+          TRIVY_VERSION: '0.77.0'
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$archive"
+          echo "$TRIVY_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" trivy
+          ./trivy --version
+      - name: Scan the tested image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_CMD: ${{ runner.temp }}/trivy
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2
         with:
+          skip-setup-trivy: 'true' # Use the checksum-verified binary above.
+          timeout: 15m
           image-ref: document-platform:dev
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
+          ignore-unfixed: 'true'
           exit-code: '1'
       - name: Save verified image for manual deployment
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: docker save document-platform:dev | gzip > image.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         with:
           name: verified-image
@@ -78,10 +100,10 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verified-image
-      - uses: azure/login@v2
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
