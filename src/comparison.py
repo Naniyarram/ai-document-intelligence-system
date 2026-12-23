@@ -77,13 +77,22 @@ def compare(records):
     return findings
 
 
-def search(pipe, names, question):
+def search(pipe, names, question, *, reranker=None, top_k=2):
     evidence = []
     for name in names:
-        retriever = HybridRetriever(pipe.embedder, pipe.all_chunks[name])
-        for hit in retriever.retrieve(
-            question, pipe.collection_ids.get(name, name), top_k=2
+        options = {"reranker": reranker} if reranker is not None else {}
+        retriever = HybridRetriever(pipe.embedder, pipe.all_chunks[name], **options)
+        hits = retriever.retrieve(
+            question,
+            pipe.collection_ids.get(name, name),
+            top_k=top_k,
+            **({"fusion": "rrf"} if reranker is not None else {}),
+        )
+        if reranker is not None and (
+            not hits or any("reranker_score" not in h for h in hits)
         ):
+            raise ValueError("Reranked evidence unavailable")
+        for hit in hits:
             hit["metadata"]["source_file"] = name
             evidence.append(hit)
     return evidence

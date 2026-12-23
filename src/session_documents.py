@@ -131,7 +131,25 @@ class Workspace(DocumentPipeline):
             group.clear()
         self.reset_conversation()
 
-    def upload(self, name, mime, data, progress=lambda message: None):
+    def upload(self, name, mime, data, progress=lambda message: None, *, vision=None):
+        # Never hold the local model lock while waiting for an external provider.
+        prepared = None
+        if vision:
+            with exclusive():
+                self.touch()
+                check(
+                    len(self.collection_ids) < MAX_DOCS
+                    and name not in self.collection_ids,
+                    "Check document count and name.",
+                )
+                progress("Reading the document and checking visual pages.")
+                prepared = parse(name, mime, data, previews=True)
+            for page in prepared:
+                if "image_bytes" in page:
+                    vision(page)
+            check(
+                sum(len(p["text"]) for p in prepared) <= 60000, "Too much visual text."
+            )
         with exclusive():
             self.pool.sweep()
             self.touch()
@@ -152,7 +170,9 @@ class Workspace(DocumentPipeline):
             )
             progress("Validating and reading the file. Image text uses local OCR.")
             uid = uuid4().hex
-            pages = [DocumentPage(uid, **p) for p in parse(name, mime, data)]
+            pages = [
+                DocumentPage(uid, **p) for p in (prepared or parse(name, mime, data))
+            ]
             progress("Splitting the document into searchable passages.")
             # Keep rows together where possible, without feeding an entire sheet to one embedding.
             for page in pages:
@@ -180,6 +200,7 @@ class Workspace(DocumentPipeline):
                 "pages": len(pages),
                 "chunks": indexed,
                 "ocr": sum(p.metadata.get("ocr", False) for p in pages),
+                "visuals": sum(bool(p.metadata.get("vision")) for p in pages),
                 "tables": sum(
                     p.content_type in ("table", "spreadsheet_row")
                     or p.metadata.get("is_table", False)
@@ -191,6 +212,8 @@ class Workspace(DocumentPipeline):
             return self.indexed_documents[name]
 
     def query(self, question, collection_name, mode="qa"):
+        if os.getenv("SESSION_AI") == "1":
+            raise InvalidUpload("Use the verified document question workflow.")
         # The public question view already holds model_lock.
         self.touch()
         check(collection_name in self.collection_ids, "Select an open document.")

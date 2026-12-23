@@ -275,22 +275,34 @@ def read_pages(path, ext):
     check(len(pages) <= 200, "Too many sections. Upload a shorter document.")
     ocr = VLMHandler()
     result = []
+    previews = 0
     for page in pages:
+        preview = False
         visual = bool(page.image_bytes)
         if visual:
+            if os.getenv("MAKE_PREVIEWS") == "1" and previews < 3:
+                from PIL import Image
+
+                with Image.open(io.BytesIO(page.image_bytes)) as frame:
+                    frame.thumbnail((1600, 1600))
+                    frame.convert("RGB").save(
+                        path.parent / f"view-{len(result)}.jpg", quality=88
+                    )
+                previews += 1
+                preview = True
             ocr.process(page, allow_vision=False)
             check(
                 page.metadata.get("ocr_processed"),
                 "Image recognition failed or timed out.",
             )
-        if page.text.strip():
+        if page.text.strip() or preview:
             result.append(
                 dict(
                     page_number=page.page_number,
                     content_type=page.content_type,
                     section_title=page.section_title,
                     text=page.text.strip(),
-                    metadata={"ocr": visual},
+                    metadata={"ocr": visual, "preview": preview},
                 )
             )
     check(result, "No readable text. Try a clearer English scan or text document.")
@@ -301,13 +313,14 @@ def read_pages(path, ext):
     return result
 
 
-def parse(name, mime, data):
-    """Run native parsers and Tesseract out of process. Only bounded JSON crosses back."""
+def parse(name, mime, data, *, previews=False):
+    """Run native parsers and Tesseract out of process. Return bounded text and optional re-encoded image previews."""
     ext = validate(name, mime, data)
     with tempfile.TemporaryDirectory(prefix="docai-") as tmp:
         path = Path(tmp) / ("input." + ext)
         path.write_bytes(data)
         env = dict(
+            MAKE_PREVIEWS="1" if previews else "0",
             PATH=os.defpath + ":/usr/local/bin",
             HOME=tmp,
             TMPDIR=tmp,
@@ -349,6 +362,18 @@ def parse(name, mime, data):
         )
         result = json.loads(output.read_bytes())
         check("error" not in result, result.get("error"))
+        for i, page in enumerate(result["pages"]):
+            if page["metadata"].pop("preview", False):
+                view = Path(tmp) / f"view-{i}.jpg"
+                check(
+                    previews
+                    and view.is_file()
+                    and not view.is_symlink()
+                    and view.stat().st_size <= 3 * MB,
+                    "Invalid visual preview.",
+                )
+                page["image_bytes"] = view.read_bytes()
+                page["image_format"] = "jpeg"
         return result["pages"]
 
 

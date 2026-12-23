@@ -17,7 +17,34 @@ usage = deque(maxlen=1000)
 
 
 class ProviderError(Exception):
-    pass
+    """Only bounded, non-sensitive failure metadata may cross the UI boundary."""
+
+    def __init__(self, reason, *, status=None, code=None):
+        super().__init__(reason)
+        self.status = status
+        self.code = code
+
+
+def error_code(response):
+    try:
+        value = response.json()["error"]["code"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if isinstance(value, int):
+        return value
+    if value in (
+        "invalid_api_key",
+        "rate_limit_exceeded",
+        "model_not_found",
+        "json_validate_failed",
+        "model_decommissioned",
+        "invalid_request_error",
+        "context_length_exceeded",
+        "insufficient_quota",
+        "invalid_model",
+    ):
+        return value
+    return None
 
 
 @dataclass
@@ -34,12 +61,26 @@ class Provider:
             raise ProviderError("schema_unsupported")
         return {"model": self.model, "messages": messages, "max_tokens": 2048}
 
-    def complete(self, messages: list, schema: type[BaseModel] | None = None):
+    def complete(
+        self,
+        messages: list,
+        schema: type[BaseModel] | None = None,
+        *,
+        verify_identity=False,
+        receipt=None,
+    ):
         if not self.enabled or not self.key:
             raise ProviderError("disabled" if not self.enabled else "missing_key")
         body = self.payload(messages, schema)
         retries = min(4, _get_int("PROVIDER_RETRIES", 2, minimum=0))
+        if verify_identity:
+            retries = 0
+            if self.name == "groq":
+                body["response_format"] = {"type": "json_object"}
+                body["reasoning_effort"] = "low"
+                body["temperature"] = 0
         for attempt in range(retries + 1):
+            status = code = None
             reason = "invalid_response"
             started = time.monotonic()
             event = dict(
@@ -58,6 +99,22 @@ class Provider:
                 status = response.status_code
                 if status == 200:
                     data = response.json()
+                    if data.get("error"):
+                        reason = "provider_error"
+                        code = error_code(response)
+                        raise ValueError()
+                    if verify_identity:
+                        actual = data.get("model")
+                        allowed = {self.model}
+                        # OpenRouter can return the canonical model without its routing suffix.
+                        if self.name == "openrouter":
+                            allowed.add(self.model.removesuffix(":free"))
+                        if actual not in allowed:
+                            reason = "unexpected_model"
+                            raise ValueError()
+                        if data["choices"][0].get("finish_reason") != "stop":
+                            reason = "incomplete_response"
+                            raise ValueError()
                     tokens = data.get("usage") or {}
                     for key in ("prompt_tokens", "completion_tokens"):
                         if isinstance(tokens.get(key), int):
@@ -66,8 +123,17 @@ class Provider:
                     if not content:
                         raise ValueError()
                     result = schema.model_validate_json(content) if schema else content
+                    if receipt is not None:
+                        receipt.update(
+                            provider=self.name,
+                            requested=self.model,
+                            returned=data.get("model"),
+                            http=status,
+                            validated=bool(schema),
+                        )
                     event["outcome"] = "ok"
                     return result
+                code = error_code(response)
                 reason = {
                     401: "auth",
                     403: "auth",
@@ -89,7 +155,7 @@ class Provider:
                 KeyError,
                 IndexError,
             ):
-                reason = "invalid_response"
+                pass
             finally:
                 event["latency_ms"] = round(1000 * (time.monotonic() - started), 2)
                 if event["outcome"] != "ok":
@@ -100,7 +166,7 @@ class Provider:
                 reason not in {"rate_limit", "server", "transport", "timeout"}
                 or attempt == retries
             ):
-                raise ProviderError(reason)
+                raise ProviderError(reason, status=status, code=code)
             time.sleep(2**attempt + random.random())
 
 

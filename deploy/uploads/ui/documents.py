@@ -1,6 +1,8 @@
 """Public document controls. Keep the raw filename out of markdown and disk paths."""
 
+import os
 import time
+
 
 import streamlit as st
 
@@ -8,6 +10,8 @@ from src.ingestion.guarded import InvalidUpload, MAX_MB, MAX_DOCS, MIME
 from src.jobs import SAMPLE, validate_file
 from src.session_documents import TTL, exclusive, model_lock, start_sweeper, Workspace
 from ui.components import link
+
+AI = os.getenv("SESSION_AI") == "1"
 
 __all__ = ["SAMPLE", "model_lock", "documents"]
 
@@ -69,6 +73,8 @@ def sidebar():
             st.rerun()
     st.caption(f"Temporary session · expires after {TTL // 60} minutes of inactivity.")
     st.caption("Use non-sensitive documents. Search and OCR run locally.")
+    if AI:
+        st.caption("AI questions use Groq and OpenRouter. Visual pages use OpenRouter.")
 
 
 def process(name, mime, data):
@@ -79,7 +85,28 @@ def process(name, mime, data):
     s.last_upload = time.monotonic()
     with st.status("Processing document", expanded=True) as status:
         try:
-            s.pipeline.upload(name, mime, data, status.write)
+            if AI:
+                from src.generation.evidence import analyze_visual
+                from src.generation.model_pair import InferenceError
+
+                receipts = []
+                try:
+                    summary = s.pipeline.upload(
+                        name,
+                        mime,
+                        data,
+                        status.write,
+                        vision=lambda page: analyze_visual(page, receipts),
+                    )
+                    summary["calls"] = receipts
+                except InferenceError as exc:
+                    status.update(
+                        label="Vision verification failed", state="error", expanded=True
+                    )
+                    st.error(str(exc))
+                    return
+            else:
+                s.pipeline.upload(name, mime, data, status.write)
         except InvalidUpload as exc:
             status.update(label="Document rejected", state="error", expanded=True)
             st.error(str(exc))
@@ -107,9 +134,14 @@ def documents():
             file = st.file_uploader(
                 "Choose a document", type=list(MIME), max_upload_size=MAX_MB
             )
+            consent = not AI or st.checkbox(
+                "I agree to send the first three visual pages to OpenRouter for analysis. Remaining visual pages use local OCR only."
+            )
             submit = st.form_submit_button("Process document", type="primary")
         if submit:
-            if file is None:
+            if not consent:
+                st.warning("Review the processing notice before uploading.")
+            elif file is None:
                 st.warning("Choose a document first.")
             elif file.name == SAMPLE.name:
                 st.warning("This name is reserved for the sample. Rename the file.")
@@ -132,6 +164,14 @@ def documents():
             f"{summary['pages']} readable pages or sections · {summary['chunks']} indexed passages · "
             f"{summary['ocr']} with OCR · {summary['tables']} table sections"
         )
+        if AI and summary["ocr"]:
+            st.caption(
+                f"{summary['visuals']} visual pages analyzed with Nemotron. Check visual interpretations against the original."
+            )
+            for receipt in summary.get("calls", []):
+                st.text(
+                    f"{receipt['provider']} · {receipt['requested']} · HTTP {receipt['http']} · {receipt['schema']} validated"
+                )
         with st.container(horizontal=True):
             link("Ask a question", "Ask", "search", name, True)
             link("Extract fields", "Extract", "fact_check", name)

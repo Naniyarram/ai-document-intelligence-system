@@ -60,6 +60,10 @@ jobs:
           docker build -f deploy/uploads/ci-models.Dockerfile -t docai-models:ci .
           docker build -f deploy/uploads/Dockerfile --build-arg BASE=docai-models:ci -t docai-uploads:ci .
           docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-uploads:ci python -u -m scripts.check_upload_image
+      - name: Check intelligence image offline with the real retriever
+        run: |
+          docker build -f deploy/intelligence/Dockerfile --build-arg BASE=docai-uploads:ci -t docai-intelligence:ci .
+          docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-intelligence:ci python -u -m scripts.check_intelligence
       - name: Exercise uploads in two independent Chromium profiles
         if: success() || (failure() && steps.upload.outcome == 'failure')
         timeout-minutes: 8
