@@ -55,11 +55,13 @@ jobs:
           python-version: '3.11'
       - run: docker compose config -q && docker build -t document-platform:dev .
       - name: Test the public upload image with real offline models
+        id: upload
         run: |
           docker build -f deploy/uploads/ci-models.Dockerfile -t docai-models:ci .
           docker build -f deploy/uploads/Dockerfile --build-arg BASE=docai-models:ci -t docai-uploads:ci .
           docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-uploads:ci python -u -m scripts.check_upload_image
       - name: Exercise uploads in two independent Chromium profiles
+        if: success() || (failure() && steps.upload.outcome == 'failure')
         timeout-minutes: 8
         run: |
           python -m pip install playwright

@@ -72,7 +72,8 @@ def click(app, label):
 
 def ui():
     def visit(total):
-        app = AppTest.from_file("app.py", default_timeout=180).run()
+        entry = Path(__file__).resolve().parents[1] / "app.py"
+        app = AppTest.from_file(str(entry), default_timeout=180).run()
         assert not app.exception
         # Submit the file and the form button in the same Streamlit run.
         app.file_uploader[0].upload(
