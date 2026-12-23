@@ -137,13 +137,15 @@ def structured(pipe, name):
             )
             with st.container(horizontal=True):
                 link("Review fields", "Review", "rule", name)
-                st.download_button(
-                    "Download extraction",
-                    json.dumps(record, indent=2),
-                    "extraction.json",
-                    "application/json",
-                    icon=":material/download:",
-                )
+                # Avoid publishing private extracts as shared media URLs in the anonymous demo.
+                if os.getenv("SESSION_UPLOADS") != "1":
+                    st.download_button(
+                        "Download extraction",
+                        json.dumps(record, indent=2),
+                        "extraction.json",
+                        "application/json",
+                        icon=":material/download:",
+                    )
             evidence(record)
             raw_data(record, "JSON and evidence")
     else:

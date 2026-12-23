@@ -55,3 +55,23 @@ def examples():
         out = BytesIO()
         img.save(out, codec)
         yield ext, out.getvalue()
+
+
+def write_samples(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for kind, data in examples():
+        target = "scan.pdf" if kind == "scan.pdf" else "invoice." + kind
+        (folder / target).write_bytes(data)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text(
+            (30, 80), "Invoice number: ABC-121\nTotal: 53219.00", fontsize=20
+        )
+        (folder / "second.pdf").write_bytes(pdf.tobytes())
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+
+    write_samples(Path(sys.argv[1]))

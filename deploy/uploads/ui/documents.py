@@ -81,11 +81,11 @@ def process(name, mime, data):
         try:
             s.pipeline.upload(name, mime, data, status.write)
         except InvalidUpload as exc:
-            status.update(label="Document rejected", state="error")
+            status.update(label="Document rejected", state="error", expanded=True)
             st.error(str(exc))
             return
         except Exception:
-            status.update(label="Processing failed", state="error")
+            status.update(label="Processing failed", state="error", expanded=True)
             st.error(
                 "Could not index this document. Try a smaller file or retry later."
             )

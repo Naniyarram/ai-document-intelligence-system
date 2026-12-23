@@ -53,6 +53,16 @@ def verify():
             and collection not in w.embedder.get_collection_names()
         )
     print("Timeout cleanup passed.")
+    sample = Workspace()
+    sample.upload(
+        "sample_consulting_agreement.txt",
+        "text/plain",
+        Path("data/sample_consulting_agreement.txt").read_bytes(),
+    )
+    hit = sample.query("What is the fixed fee?", "sample_consulting_agreement.txt")
+    assert "84,200" in hit["answer"] and any(s["page"] == 5 for s in hit["sources"])
+    sample.clear()
+    print("Sample contract cited page six.")
 
 
 def click(app, label):
@@ -64,9 +74,10 @@ def ui():
     def visit(total):
         app = AppTest.from_file("app.py", default_timeout=180).run()
         assert not app.exception
+        # Submit the file and the form button in the same Streamlit run.
         app.file_uploader[0].upload(
             "shared.txt", f"Invoice number: ABC\nTotal: {total}".encode(), "text/plain"
-        ).run()
+        )
         click(app, "Process document")
         assert app.session_state["active_doc"] == "shared.txt"
         return app

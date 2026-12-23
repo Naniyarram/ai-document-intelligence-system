@@ -59,6 +59,17 @@ jobs:
           docker build -f deploy/uploads/ci-models.Dockerfile -t docai-models:ci .
           docker build -f deploy/uploads/Dockerfile --build-arg BASE=docai-models:ci -t docai-uploads:ci .
           docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-uploads:ci python -u -m scripts.check_upload_image
+      - name: Exercise uploads in two independent Chromium profiles
+        timeout-minutes: 8
+        run: |
+          python -m pip install playwright
+          docker run -d --name upload-test --cpus=1 --memory=2g --memory-swap=2g -p 127.0.0.1:8561:8501 docai-uploads:ci
+          trap 'docker stop upload-test' EXIT
+          docker exec upload-test python -m scripts.upload_samples /tmp/samples
+          docker cp upload-test:/tmp/samples "$RUNNER_TEMP/samples"
+          curl -fsS --retry 12 --retry-delay 2 --retry-connrefused http://127.0.0.1:8561/_stcore/health
+          python scripts/check_upload_browser.py http://127.0.0.1:8561/ "$RUNNER_TEMP/samples"
+          docker exec upload-test cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
       - run: |
           python -m pip install httpx
           docker compose up -d --no-build

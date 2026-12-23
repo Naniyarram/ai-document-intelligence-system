@@ -3,6 +3,7 @@ ARG BASE=acrdocai.azurecr.io/ai-document-intelligence@sha256:ca4b99bdec1e79506de
 FROM ${BASE}
 WORKDIR /app
 COPY --chmod=755 deploy/option-a/overlay/ /app/
+COPY --chmod=644 ui/workflows.py /app/ui/
 COPY --chmod=755 deploy/uploads/ui/ /app/ui/
 COPY --chmod=644 scripts/upload_samples.py scripts/check_upload_image.py /app/scripts/
 COPY --chmod=644 src/session_documents.py /app/src/
@@ -10,7 +11,7 @@ COPY --chmod=644 src/ingestion/guarded.py src/ingestion/document_loader.py /app/
 COPY --chmod=644 src/retrieval/hybrid_retriever.py /app/src/retrieval/
 COPY --chmod=644 src/embeddings/embedder.py /app/src/embeddings/
 COPY --chmod=644 src/extraction/structured.py /app/src/extraction/
-ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 ALLOW_EXTERNAL_TEXT=false ALLOW_EXTERNAL_VISION=false \
+ENV SESSION_UPLOADS=1 HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 ALLOW_EXTERNAL_TEXT=false ALLOW_EXTERNAL_VISION=false \
     ENABLE_LOCAL_LLM_FALLBACK=true LOCAL_HASH_EMBEDDINGS=0 DISABLE_RERANKER=0 \
     EMBEDDING_LOCAL_FILES_ONLY=true RERANKER_LOCAL_FILES_ONLY=true OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
     TOKENIZERS_PARALLELISM=false PYTHON_DOTENV_DISABLED=1 ANONYMIZED_TELEMETRY=False \

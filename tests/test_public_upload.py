@@ -105,3 +105,38 @@ def test_limit():
     w.collection_ids.update({str(i): "existing" for i in range(MAX_DOCS)})
     with pytest.raises(InvalidUpload, match="limit"):
         w.upload("new.txt", "text/plain", b"test")
+
+
+def test_word_picture_is_searchable():
+    from docx import Document
+
+    image = dict(examples())["png"]
+    doc = Document()
+    doc.add_paragraph("Invoice attachment")
+    doc.add_picture(io.BytesIO(image))
+    buf = io.BytesIO()
+    doc.save(buf)
+    sections = parse("cover.docx", "", buf.getvalue())
+    assert "84200.00" in sections[-1]["text"]
+    assert sections[-1]["section_title"] == "Embedded image 1"
+
+
+def test_multipage_tiff():
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(dict(examples())["png"]))
+    data = io.BytesIO()
+    img.save(data, "TIFF", save_all=True, append_images=[img])
+    pages = parse("many.tiff", "image/tiff", data.getvalue())
+    assert [p["page_number"] for p in pages] == [0, 1]
+    assert all("84200.00" in p["text"] for p in pages)
+
+
+def test_pdf_over_page_limit():
+    import pymupdf
+
+    with pymupdf.open() as pdf:
+        for i in range(guarded.MAX_PAGES + 1):
+            pdf.new_page()
+        with pytest.raises(InvalidUpload, match="15 pages"):
+            parse("long.pdf", "application/pdf", pdf.tobytes())
