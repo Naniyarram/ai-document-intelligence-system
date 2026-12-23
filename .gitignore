@@ -40,3 +40,5 @@ Thumbs.db
 
 # local scratch files
 scratch/
+data/store/
+.streamlit/secrets.toml

@@ -1,0 +1,6 @@
+[
+  ["invoice", "Invoice Number: INV-22\nVendor: Cedar\nTotal: 12.90", {"identifier":"INV-22","vendor":"Cedar","total":"12.90"}],
+  ["order", "PO Number: P-5\nQuantity: 7", {"identifier":"P-5","quantity":"7"}],
+  ["contract", "Parties: North and South\nSigned on 2024-01-01", {"parties":"North and South","issued":"2024-01-01"}],
+  ["financial report", "Revenue: 90\nExpenses: 22\nProfit: 68", {"revenue":"90","expenses":"22","profit":"68"}]
+]

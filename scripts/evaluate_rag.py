@@ -74,7 +74,7 @@ warnings.filterwarnings("ignore")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from pipeline import DocumentPipeline  # noqa: E402
-from config import Config  # noqa: E402
+from src.providers import provider  # noqa: E402
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Evaluation Document
@@ -600,26 +600,19 @@ def run_evaluation():
         answer    = ""
         llm_error = None
 
-        for attempt in range(1, 3):  # max 2 attempts
-            try:
-                response = pipeline.query(q, collection_name=collection_name)
-                answer   = response.get("answer", "")
-                error_phrases = [
-                    "api authentication failed", "rate limit",
-                    "no documents have been indexed", "llm error",
-                ]
-                if any(p in answer.lower() for p in error_phrases):
-                    raise RuntimeError(f"LLM error response: {answer[:80]}")
+        response = {}
+        pipeline.reset_conversation()
+        try:
+            response = pipeline.query(q, collection_name=collection_name)
+            answer = response.get("answer", "")
+            if not answer or response.get("model") in (None, "local-fallback") or response.get("reason"):
+                llm_error = response.get("reason") or "no_remote_answer"
+                failed_llm += 1
+            else:
                 succeeded_llm += 1
-                break
-            except Exception as exc:
-                llm_error = str(exc)
-                if attempt < 2:
-                    print(f"         Attempt {attempt} failed. Retry in 6s...")
-                    time.sleep(6)
-                else:
-                    print(f"         All attempts failed — skipping LLM for {qid}")
-                    failed_llm += 1
+        except Exception as exc:
+            llm_error = type(exc).__name__
+            failed_llm += 1
 
         # ── Retrieve chunks for metrics ───────────────────────────────
         retrieved_texts    = []
@@ -638,6 +631,8 @@ def run_evaluation():
         ret_hit = compute_retrieval_recall_at_k(retrieved_texts, ref)
 
         result_entry = {
+            "answer_model": response.get("model"),
+            "requested_provider": provider().name,
             "id":                    qid,
             "difficulty":            diff,
             "question":              q,
@@ -778,7 +773,7 @@ def run_evaluation():
     project_root  = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     artifact_dir  = os.path.join(project_root, "artifacts", "evaluation")
     os.makedirs(artifact_dir, exist_ok=True)
-    artifact_path = os.path.join(artifact_dir, "rag_evaluation_results.json")
+    artifact_path = os.path.join(artifact_dir, f"rag-{time.time_ns()}.json")
 
     # Remove internal-only fields before saving
     clean_results = []
@@ -790,8 +785,8 @@ def run_evaluation():
         "schema_version":        "2.0",
         "evaluation_timestamp":  time.strftime("%Y-%m-%dT%H:%M:%S"),
         "document":              collection_name,
-        "model_backend":         Config.get_backend_name(),
-        "llm_model":             Config.get_llm_model(),
+        "model_backend":         provider().name,
+        "llm_model":             provider().model,
         "num_questions":         n,
         "llm_answers_succeeded": succeeded_llm,
         "llm_answers_failed":    failed_llm,
