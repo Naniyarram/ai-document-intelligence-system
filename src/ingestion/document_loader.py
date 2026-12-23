@@ -205,10 +205,9 @@ class DocumentLoader:
 
             if tag == "p":
                 # It's a paragraph
-                para_text = "".join(
-                    node.text for node in element.iter()
-                    if node.tag.endswith("}t") and node.text
-                ).strip()
+                # Word stores soft breaks and tabs separately from text runs.
+                from docx.text.paragraph import Paragraph
+                para_text = Paragraph(element, doc).text.strip()
 
                 if not para_text:
                     continue
@@ -246,6 +245,11 @@ class DocumentLoader:
                 # It's a table — extract as a text grid
                 table_text = self._extract_docx_table(element)
                 if table_text:
+                    if current_text_parts:
+                        pages.append(DocumentPage(filename, section_page_num, current_section,
+                                                  "\n".join(current_text_parts)))
+                        current_text_parts = []
+                        section_page_num += 1
                     pages.append(DocumentPage(
                         source_file=filename,
                         page_number=section_page_num,
@@ -481,6 +485,9 @@ class DocumentLoader:
         for slide_num, slide in enumerate(prs.slides):
             text_parts = []
             for shape in slide.shapes:
+                if shape.has_table:
+                    for row in shape.table.rows:
+                        text_parts.append(" | ".join(cell.text.strip() for cell in row.cells))
                 if shape.has_text_frame:
                     for para in shape.text_frame.paragraphs:
                         text = para.text.strip()
@@ -493,7 +500,7 @@ class DocumentLoader:
                     page_number=slide_num,
                     section_title=f"Slide {slide_num + 1}",
                     text="\n".join(text_parts),
-                    content_type="text",
+                    content_type="table" if any(shape.has_table for shape in slide.shapes) else "text",
                     metadata={"slide": slide_num + 1, "source": filename}
                 ))
 

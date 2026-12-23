@@ -201,7 +201,7 @@ class Embedder:
             embeddings = self.model.encode(
                 texts,
                 show_progress_bar=True,
-                batch_size=32,
+                batch_size=getattr(self, "inference_batch_size", 32),
                 convert_to_numpy=True,
             )
 

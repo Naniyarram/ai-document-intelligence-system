@@ -22,13 +22,13 @@ class HybridRetriever:
     If reranker is unavailable, falls back to score-sorted results.
     """
 
-    def __init__(self, embedder, chunks: list):
+    def __init__(self, embedder, chunks: list, *, reranker=None):
         self.embedder = embedder
         self.chunks   = chunks or []
         self.bm25_chunks = []
 
         self.bm25_index = self._build_bm25(self.chunks)
-        self.reranker   = self._load_reranker()
+        self.reranker   = reranker if reranker is not None else self._load_reranker()
 
     # BM25 Index Builder
 
@@ -148,7 +148,7 @@ class HybridRetriever:
             return []
 
         # Stage 3: Rerank (or sort by score if reranker unavailable)
-        if self.reranker and len(all_candidates) > top_k:
+        if self.reranker and (len(all_candidates) > top_k or fusion == "rrf"):
             results = self._rerank(query, all_candidates, top_k)
         else:
             results = sorted(all_candidates, key=lambda x: x["score"], reverse=True)[:top_k]

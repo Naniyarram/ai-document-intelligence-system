@@ -132,11 +132,11 @@ def extract(kind, chunks, remote=False):
             "due date": "due",
         }
         for chunk in chunks:
-            for line in chunk.text.splitlines():
+            for line in re.split(r"\n|\s+\|\s+(?=[\w ]{1,40}:)", chunk.text):
                 label, _, value = line.partition(":")
                 label = label.strip().lower()
                 key = aliases.get(label, label.replace(" ", "_"))
-                if key in schema.model_fields and value.strip():
+                if key in schema.model_fields and 0 < len(value.strip()) <= 2000:
                     candidates.append(
                         Evidence(field=key, raw=value.strip(), page=chunk.page_number)
                     )
