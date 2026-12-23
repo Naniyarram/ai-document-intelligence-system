@@ -1,0 +1,3 @@
+[lint.per-file-ignores]
+# The entry point disables remote providers before the UI imports its configuration.
+"overlay/app.py" = ["E402"]
