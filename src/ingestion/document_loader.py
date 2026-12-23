@@ -1,3 +1,4 @@
+from src.telemetry import timed
 
 # src/ingestion/document_loader.py
 
@@ -55,6 +56,7 @@ class DocumentLoader:
         # returns List[DocumentPage]
     """
 
+    @timed("parse")
     def load(self, file_path: str) -> List[DocumentPage]:
         """
         Main entry point. Give it any supported file, get back a list of pages.
@@ -90,6 +92,7 @@ class DocumentLoader:
 
     # PDF Parser
 
+    @timed("pdf")
     def _load_pdf(self, file_path: str) -> List[DocumentPage]:
         """
         Parse PDF pages.
@@ -99,7 +102,7 @@ class DocumentLoader:
         - Does it have images/charts? → also capture image for VLM
         - Is it purely a scanned page? → mark as 'scanned' for OCR
         """
-        import fitz  # PyMuPDF
+        import pymupdf as fitz
 
         pages = []
         doc = fitz.open(file_path)
@@ -174,7 +177,9 @@ class DocumentLoader:
         """Render a PDF page as a PNG image (for VLM processing)."""
         # Render at 150 DPI — good enough for VLM, not too heavy
         # Simpler approach using fitz directly
-        mat = __import__("fitz").Matrix(150 / 72, 150 / 72)  # 150 DPI
+        import pymupdf
+        scale = min(150 / 72, 3000 / max(page.rect.width, page.rect.height, 1))
+        mat = pymupdf.Matrix(scale, scale)
         pix = page.get_pixmap(matrix=mat)
         return pix.tobytes("png")
 

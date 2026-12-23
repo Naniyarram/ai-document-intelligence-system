@@ -1,0 +1,184 @@
+"""Provider-specific payloads and a common, bounded HTTP transport."""
+
+from src.telemetry import record
+import base64
+import os
+import random
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from config import Config, _get_bool, _get_int
+
+usage = deque(maxlen=1000)
+
+
+class ProviderError(Exception):
+    pass
+
+
+@dataclass
+class Provider:
+    name: str
+    url: str
+    model: str
+    key: str = field(repr=False)
+    timeout: int
+    enabled: bool
+
+    def payload(self, messages, schema):
+        if schema:
+            raise ProviderError("schema_unsupported")
+        return {"model": self.model, "messages": messages, "max_tokens": 2048}
+
+    def complete(self, messages: list, schema: type[BaseModel] | None = None):
+        if not self.enabled or not self.key:
+            raise ProviderError("disabled" if not self.enabled else "missing_key")
+        body = self.payload(messages, schema)
+        retries = min(4, _get_int("PROVIDER_RETRIES", 2, minimum=0))
+        for attempt in range(retries + 1):
+            reason = "invalid_response"
+            started = time.monotonic()
+            event = dict(
+                provider=self.name,
+                model=self.model,
+                attempt=attempt,
+                outcome="invalid_response",
+            )
+            try:
+                response = httpx.post(
+                    self.url + "/chat/completions",
+                    json=body,
+                    timeout=self.timeout,
+                    headers={"Authorization": f"Bearer {self.key}"},
+                )
+                status = response.status_code
+                if status == 200:
+                    data = response.json()
+                    tokens = data.get("usage") or {}
+                    for key in ("prompt_tokens", "completion_tokens"):
+                        if isinstance(tokens.get(key), int):
+                            event[key] = tokens[key]
+                    content = data["choices"][0]["message"]["content"].strip()
+                    if not content:
+                        raise ValueError()
+                    result = schema.model_validate_json(content) if schema else content
+                    event["outcome"] = "ok"
+                    return result
+                reason = {
+                    401: "auth",
+                    403: "auth",
+                    402: "quota",
+                    429: "rate_limit",
+                    408: "timeout",
+                }.get(status, "server" if status >= 500 else "request")
+                if status == 429 and "quota" in response.text.lower():
+                    reason = "quota"
+            except httpx.TimeoutException:
+                reason = "timeout"
+            except httpx.TransportError:
+                reason = "transport"
+            except (
+                ValidationError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                KeyError,
+                IndexError,
+            ):
+                reason = "invalid_response"
+            finally:
+                event["latency_ms"] = round(1000 * (time.monotonic() - started), 2)
+                if event["outcome"] != "ok":
+                    event["outcome"] = reason
+                usage.append(event)
+                record("provider", **event)
+            if (
+                reason not in {"rate_limit", "server", "transport", "timeout"}
+                or attempt == retries
+            ):
+                raise ProviderError(reason)
+            time.sleep(2**attempt + random.random())
+
+
+class Groq(Provider):
+    def payload(self, messages, schema):
+        if any(not isinstance(m["content"], str) for m in messages):
+            raise ProviderError("text_only")
+        body = dict(model=self.model, messages=messages, max_completion_tokens=4096)
+        if schema:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": schema.model_json_schema(),
+                    "strict": False,
+                },
+            }
+        return body
+
+
+class OpenRouter(Provider):
+    def payload(self, messages, schema):
+        return {
+            **super().payload(messages, schema),
+            "provider": {"allow_fallbacks": False},
+        }
+
+
+def provider(vision=False):
+    name = os.getenv(
+        "VISION_PROVIDER" if vision else "TEXT_PROVIDER",
+        "openrouter" if vision else "groq",
+    ).lower()
+    enabled = _get_bool(
+        "ALLOW_EXTERNAL_VISION" if vision else "ALLOW_EXTERNAL_TEXT", False
+    )
+    timeout = _get_int(
+        "VISION_TIMEOUT" if vision else "TEXT_TIMEOUT", 90 if vision else 60
+    )
+    override = Config.VLM_MODEL if vision else Config.LLM_MODEL
+    if name == "groq" and not vision:
+        return Groq(
+            name,
+            "https://api.groq.com/openai/v1",
+            override or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+            os.getenv("GROQ_API_KEY", ""),
+            timeout,
+            enabled,
+        )
+    if name == "openrouter":
+        model = os.getenv(
+            "OPENROUTER_VISION_MODEL", "nvidia/nemotron-3.5-super-vl:free"
+        )
+        return OpenRouter(
+            name,
+            "https://openrouter.ai/api/v1",
+            override or (model if vision else Config.DEFAULT_OR_LLM),
+            Config.OPENROUTER_API_KEY,
+            timeout,
+            enabled,
+        )
+    if name == "huggingface":
+        return Provider(
+            name,
+            "https://router.huggingface.co/v1",
+            override or (Config.DEFAULT_HF_VLM if vision else Config.DEFAULT_HF_LLM),
+            Config.HF_TOKEN or Config.HF_API_KEY,
+            timeout,
+            enabled,
+        )
+    raise ProviderError("unsupported_provider")
+
+
+def describe(image: bytes, fmt: str, prompt: str):
+    client = provider(True)
+    url = f"data:image/{fmt};base64," + base64.b64encode(image).decode("ascii")
+    content = [
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": prompt},
+    ]
+    return client.complete([{"role": "user", "content": content}]), client.model

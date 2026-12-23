@@ -56,10 +56,9 @@ def check_setup():
     # key = Config.API_KEY
     key = Config.get_api_key()
     if key and key not in ("sk-or-your-key-here", "your-api-key-here", ""):
-        masked   = f"{key[:10]}...{key[-4:]}" if len(key) > 14 else key
         # provider = Config.PROVIDER
         provider = Config.get_backend_name()
-        print(f"  ✅ API key configured — provider: {provider} ({masked})")
+        print(f"  ✅ API key configured — provider: {provider}")
         print(f"     LLM : {Config.get_llm_model()}")
         print(f"     VLM : {Config.get_vlm_model()}")
         print(f"     URL : {Config.get_base_url()}")

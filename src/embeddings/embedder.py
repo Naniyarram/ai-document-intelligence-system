@@ -1,3 +1,4 @@
+from src.telemetry import timed
 # ─────────────────────────────────────────────────────────
 # src/embeddings/embedder.py
 #
@@ -107,6 +108,8 @@ class Embedder:
         No API key or internet connection needed after download.
         """
         try:
+            if os.getenv("LOCAL_HASH_EMBEDDINGS") == "1":
+                return LocalHashEmbeddingModel()
             from sentence_transformers import SentenceTransformer
 
             logger.info(f"Loading embedding model: {Config.EMBEDDING_MODEL}")
@@ -137,6 +140,9 @@ class Embedder:
         import chromadb
         from chromadb.config import Settings
 
+        if os.getenv("CHROMA_HOST"):
+            return chromadb.HttpClient(host=os.environ["CHROMA_HOST"], port=int(os.getenv("CHROMA_PORT", "8000")),
+                                       ssl=os.getenv("CHROMA_SSL") == "true")
         os.makedirs(Config.CHROMA_DB_PATH, exist_ok=True)
 
         # anonymized_telemetry=False stops ChromaDB from phoning home
@@ -147,6 +153,7 @@ class Embedder:
         logger.info(f"ChromaDB initialized at: {Config.CHROMA_DB_PATH}")
         return client
 
+    @timed("embedding_index")
     def index(self, chunks: List[TextChunk], collection_name: str) -> int:
         """
         Embed all chunks and store in ChromaDB.
@@ -230,6 +237,7 @@ class Embedder:
                 pass
             raise
 
+    @timed("dense")
     def dense_search(
         self,
         query: str,

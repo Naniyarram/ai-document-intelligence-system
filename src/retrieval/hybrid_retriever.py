@@ -1,3 +1,4 @@
+from src.telemetry import timed
 
 # src/retrieval/hybrid_retriever.py
 
@@ -87,6 +88,9 @@ class HybridRetriever:
     def _load_reranker(self):
         """Load cross-encoder reranker. Returns None if unavailable."""
         try:
+            import os
+            if os.getenv("DISABLE_RERANKER") == "1":
+                return None
             from sentence_transformers import CrossEncoder
             try:
                 if Config.RERANKER_LOCAL_FILES_ONLY:
@@ -106,11 +110,13 @@ class HybridRetriever:
 
     # Main Retrieve Method
 
+    @timed("retrieve")
     def retrieve(
         self,
         query: str,
         collection_name: str,
         top_k: int = None,
+        fusion: str = 'legacy',
     ) -> List[dict]:
         """
         Full 3-stage retrieval.
@@ -132,7 +138,10 @@ class HybridRetriever:
         logger.debug(f"Dense: {len(dense_results)} candidates")
 
         # Merge + deduplicate
-        all_candidates = self._merge(bm25_results, dense_results)
+        if fusion not in {"legacy", "rrf"}:
+            raise ValueError("Unknown fusion")
+        merge = self._rrf if fusion == "rrf" else self._merge
+        all_candidates = merge(bm25_results, dense_results)
         logger.debug(f"Merged pool: {len(all_candidates)} unique candidates")
 
         if not all_candidates:
@@ -182,6 +191,20 @@ class HybridRetriever:
 
     # Merge + Deduplicate
 
+    @staticmethod
+    def _rrf(*rankings):
+        pool = {}
+        for ranking in rankings:
+            seen = set()
+            for rank, hit in enumerate(ranking, 1):
+                meta = hit["metadata"]
+                identity = (meta["source_file"], meta["page_number"], meta["chunk_index"])
+                if identity not in seen:
+                    row = pool.setdefault(identity, dict(hit, score=0.0))
+                    row["score"] += 1 / (60 + rank)
+                    seen.add(identity)
+        return list(pool.values())
+
     def _merge(
         self,
         bm25_results: List[dict],
@@ -212,6 +235,7 @@ class HybridRetriever:
 
     # Stage 3: Cross-Encoder Reranker
 
+    @timed("rerank")
     def _rerank(
         self,
         query: str,
