@@ -54,16 +54,38 @@ def chart():
         return page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png"), right
 
 
-def verify_scan_and_chart(workspace, fixtures, receipts):
+def verify_calls(receipts, *, visual):
+    """Only an explicitly rejected first draft can precede a fresh draft."""
+    offset = int(visual)
+    expected = ["Visual"] if visual else []
+    rejected = [i for i, r in enumerate(receipts) if r.get("grounded") is False]
+    if rejected:
+        assert rejected == [offset]
+        expected.append("Draft")
+    expected.extend(["Draft", "Verdict"])
+    assert [r["schema"] for r in receipts] == expected
+    assert receipts[-2].get("numeric_check") == "passed"
+    for r in receipts:
+        model = GROQ_VISION if r["schema"] == "Visual" else GROQ
+        assert r["requested"] == r["returned"] == model
+        assert r["validated"] and r["http"] == 200 and r["provider"] == "groq"
+
+
+def verify_scan_and_chart(workspace, fixtures, receipts, *, chart_only=False):
     import re
 
     png, color = chart()
-    for filename, mime, data, page_number, wanted, question in [
-        ("scan.pdf", "application/pdf", fixtures["scan.pdf"], 2, "84200",
-         "What is the invoice total? Give the exact amount."),
+    cases = []
+    if not chart_only:
+        cases.append(("scan.pdf", "application/pdf", fixtures["scan.pdf"], 2, "84200",
+                      "What is the invoice total? Give the exact amount."))
+    cases.append(
         ("chart.png", "image/png", png, 1, color,
-         "What color is the tallest bar? Cite the visual evidence."),
-    ]:
+         "What color is the tallest bar? Cite the visual evidence.")
+    )
+    for filename, mime, data, page_number, wanted, question in cases:
+        start = len(receipts)
+
         def visual(page):
             assert page["page_number"] + 1 == page_number
             if filename == "scan.pdf":
@@ -86,13 +108,14 @@ def verify_scan_and_chart(workspace, fixtures, receipts):
         info = workspace.upload(filename, mime, data, vision=visual)
         assert info["visuals"] == 1
         result = answer(workspace, [filename], question, receipts)
+        verify_calls(receipts[start:], visual=True)
         assert result.status == "supported" and matches(result.answer)
         assert any(s.document == filename and s.visual and s.page == page_number
                    and matches(s.quote) for s in result.sources)
         print("CHECK Visual retrieval, answer and citation passed", filename, "page", page_number)
 
 
-def verify_comparison(result, receipts, comparison_only):
+def verify_comparison(result, receipts):
     if result.status != "supported":
         raise InferenceError("The comparison did not return a supported answer.")
     expected = {"invoice.pdf": "84200.00", "other.txt": "53219.00"}
@@ -104,30 +127,21 @@ def verify_comparison(result, receipts, comparison_only):
             for s in result.sources
         ):
             raise InferenceError("Invoice total lacks its original document and page.")
-    expected_calls = [] if comparison_only else ["Visual", "Draft", "Verdict"] * 2
-    rejected = [i for i, r in enumerate(receipts) if r.get("grounded") is False]
-    if rejected:
-        assert rejected == [len(expected_calls)]
-        expected_calls.append("Draft")
-    expected_calls.extend(["Draft", "Verdict"])
-    assert [r["schema"] for r in receipts] == expected_calls
-    assert receipts[-2].get("numeric_check") == "passed"
-    for r in receipts:
-        model = GROQ_VISION if r["schema"] == "Visual" else GROQ
-        assert r["requested"] == r["returned"] == model
-        assert r["validated"] and r["http"] == 200 and r["provider"] == "groq"
+    verify_calls(receipts, visual=False)
     print("CHECK Both exact totals matched their own source on page 1.")
     print("CHECK Cross-document invoice comparison passed.")
 
 
-def run(live=False, comparison_only=False):
+def run(live=False, comparison_only=False, *, chart_only=False):
+    if chart_only and (not live or comparison_only):
+        raise ValueError("Chart validation requires live inference without comparison_only")
     if comparison_only and not live:
         raise ValueError("Comparison requires live inference")
     if live and not comparison_only:
         catalog()
     a, b = Workspace(), Workspace()
     receipts = []
-    fixtures = dict(examples())
+    fixtures = {} if chart_only else dict(examples())
     if not live:
         # Exercise actual raster decoding and OCR in isolation. No fabricated VLM output.
         from streamlit.testing.v1 import AppTest
@@ -141,7 +155,9 @@ def run(live=False, comparison_only=False):
         print("Streamlit loaded. Scanned invoice rendered and OCR matched.")
     try:
         if live and not comparison_only:
-            verify_scan_and_chart(a, fixtures, receipts)
+            verify_scan_and_chart(a, fixtures, receipts, chart_only=chart_only)
+            if chart_only:
+                return
             a.clear()
             a = Workspace()
         a.upload("invoice.pdf", "application/pdf", fixtures["pdf"])
@@ -165,8 +181,9 @@ def run(live=False, comparison_only=False):
             "Hybrid retrieval and reranking across two documents passed. Foreign name denied."
         )
         if live:
+            start = len(receipts)
             result = answer(a, names, q, receipts)
-            verify_comparison(result, receipts, comparison_only)
+            verify_comparison(result, receipts[start:])
         else:
             assert not client_for(GROQ).key and not client_for(GROQ_VISION).key
             try:
@@ -194,10 +211,13 @@ def run(live=False, comparison_only=False):
 if __name__ == "__main__":
     flags = argparse.ArgumentParser()
     flags.add_argument("--live", action="store_true")
+    flags.add_argument("--chart-only", action="store_true", help="Use with --live for just the chart.")
     args = flags.parse_args()
+    if args.chart_only and not args.live:
+        flags.error("--chart-only requires --live")
     if os.getenv("SESSION_AI") != "1":
         raise SystemExit("Use the intelligence image")
     try:
-        run(args.live)
+        run(args.live, chart_only=args.chart_only)
     except InferenceError as exc:
         raise SystemExit(str(exc)) from None

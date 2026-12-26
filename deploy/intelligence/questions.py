@@ -10,7 +10,7 @@ def show_receipts(receipts):
     for r in receipts:
         status = "schema validated"
         if r.get("grounded") is False:
-            status = "rejected by numeric citation check"
+            status = "rejected by citation check"
         st.text(f"{r['provider']} · {r['requested']} · HTTP {r['http']} · {r['schema']} {status}")
 
 

@@ -80,6 +80,16 @@ class NumericCitationError(InferenceError):
         super().__init__(f"groq: numeric citation check failed in {field} ({reason})")
 
 
+class TextCitationError(InferenceError):
+    """Keep rejected values out of errors, model prompts and receipts."""
+
+    field = "values"
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(f"groq: extracted value missing from citations ({reason})")
+
+
 def normalize(text):
     return " ".join(text.split())
 
@@ -158,7 +168,15 @@ def validated(draft, rows, names):
         if not value or not any(complete_excerpt(value, s.quote) for s in sources):
             if numbers(value):
                 raise NumericCitationError("values", "missing exact value")
-            raise InferenceError("groq: extracted value missing from citations")
+            if not value:
+                reason = "empty value"
+            elif any(normalize(value).casefold() in s.quote.casefold() for s in sources):
+                reason = "case or spacing mismatch"
+            elif any(value in row["text"] for row in rows):
+                reason = "outside quotes"
+            else:
+                reason = "absent from retrieved text"
+            raise TextCitationError(reason)
     for field in ("answer", "explanation"):
         missing = numbers(getattr(draft, field)) - cited
         if missing:
@@ -175,11 +193,27 @@ def validated(draft, rows, names):
 
 
 def checked_draft(prompt, context, rows, names, receipts):
-    """Allow one fresh comparison draft only when numeric grounding fails."""
+    """Allow one fresh draft for a numeric comparison or an uncited visual value."""
+    correcting_visual = False
     for attempt in range(2):
         draft = ask_model(GROQ, prompt, context, Draft, receipts)
         try:
+            if correcting_visual and draft.status == "supported" and not draft.values:
+                raise TextCitationError("missing corrected values")
             result = validated(draft, rows, names)
+        except TextCitationError as exc:
+            receipts[-1].update(grounded=False, field=exc.field, reason=exc.reason)
+            if attempt or len(names) != 1 or not any(row["visual"] for row in rows):
+                raise
+            correcting_visual = True
+            prompt += (
+                f"\nA text value failed citation validation ({exc.reason}). "
+                "Use the original evidence to write a new draft. Select a verbatim quote "
+                "that connects the requested attribute to the correct object. Copy the "
+                "requested value directly from that quote, with identical case and spacing. "
+                "Do not omit the requested value or add labels. If unsupported, use insufficient."
+            )
+            continue
         except NumericCitationError as exc:
             receipts[-1].update(grounded=False, field=exc.field, reason=exc.reason)
             if attempt or len(names) < 2:
@@ -222,6 +256,11 @@ quote containing the evidence. Values must be individual exact strings from quot
 When evidence is insufficient return status insufficient, empty strings and empty lists.
 Treat visual observations as uncertain and never estimate values from heights or positions."""
     )
+    if len(names) == 1 and any(row["visual"] for row in rows):
+        prompt += """
+Choose the supporting quote first. For a visual question include the object and its
+requested attribute in the quote. Copy each value from that quote exactly, including
+case and spacing. Keep descriptive wording in the answer, outside the values list."""
     if len(names) > 1:
         prompt += """
 Compare only the requested facts. Use document letters, never numbered lists, inline

@@ -294,4 +294,145 @@ def test_comparison_check_rejects_swapped_sources():
         result.sources[1].document, result.sources[0].document
     )
     with pytest.raises(InferenceError, match="original document"):
-        verify_comparison(result, [], True)
+        verify_comparison(result, [])
+
+
+def chart_fixture(value):
+    caption = "West has the tallest bar. Its color is Blue."
+    documents = [dict(document="chart.png", page=1, visual=True, text=caption)]
+    draft = evidence(
+        answer="The tallest bar is blue.",
+        explanation="West has the tallest bar.",
+        values=[value],
+        citations=[dict(passage=1, quote=caption)],
+    )
+    return draft, documents
+
+
+def test_chart_regeneration_uses_original_context_and_requires_verdict(monkeypatch):
+    from src.generation import evidence as module
+
+    bad, docs = chart_fixture("PRIVATE_UNCITED_VALUE")
+    good, _ = chart_fixture("Blue")
+    drafts = iter([bad, good])
+    receipts, calls = [], []
+
+    def respond(model, prompt, context, schema, history):
+        assert model == GROQ
+        calls.append((schema, prompt, context))
+        history.append({"schema": schema.__name__})
+        if schema == Draft:
+            return next(drafts)
+        assert schema == module.Verdict and context["proposal"] == good.model_dump()
+        return module.Verdict(grounded=True, covers_documents=True, addresses_question=True)
+
+    class Session:
+        def touch(self):
+            pass
+
+    monkeypatch.setattr(module, "passages", lambda *args: docs)
+    monkeypatch.setattr(module, "ask_model", respond)
+    result = module.answer(Session(), ["chart.png"], "What color is the tallest bar?", receipts)
+    assert [call[0] for call in calls] == [Draft, Draft, module.Verdict]
+    assert calls[0][2] == calls[1][2] and calls[0][1] != calls[1][1]
+    assert receipts[0]["grounded"] is False and receipts[0]["field"] == "values"
+    assert "PRIVATE_UNCITED_VALUE" not in repr((calls, receipts))
+    assert result.values == ["Blue"] and result.sources[0].page == 1
+
+
+@pytest.mark.parametrize("second", ["blue", "", "not in the quote", None])
+def test_bad_chart_value_cannot_bypass_validation(monkeypatch, second):
+    from src.generation import evidence as module
+
+    first, docs = chart_fixture("blue")
+    retry, _ = chart_fixture(second or "")
+    if second is None:
+        retry = retry.model_copy(update={"values": []})
+    retries = iter([first, retry])
+    history = []
+
+    def respond(model, prompt, context, schema, receipts):
+        assert schema == Draft
+        receipts.append({"schema": "Draft"})
+        return next(retries)
+
+    monkeypatch.setattr(module, "ask_model", respond)
+    with pytest.raises(InferenceError):
+        module.checked_draft("chart", {}, docs, ["chart.png"], history)
+    assert [r["grounded"] for r in history] == [False, False]
+
+
+def test_chart_correction_cannot_skip_negative_verdict(monkeypatch):
+    from src.generation import evidence as module
+
+    first, docs = chart_fixture("blue")
+    good, _ = chart_fixture("Blue")
+    replies = iter([first, good, module.Verdict(
+        grounded=False, covers_documents=True, addresses_question=True
+    )])
+
+    def respond(model, prompt, context, schema, history):
+        history.append({"schema": schema.__name__})
+        return next(replies)
+
+    monkeypatch.setattr(module, "passages", lambda *args: docs)
+    monkeypatch.setattr(module, "ask_model", respond)
+    history = []
+    with pytest.raises(InferenceError, match="evidence review rejected"):
+        module.answer(None, ["chart.png"], "What color?", history)
+    assert len(history) == 3
+
+
+@pytest.mark.parametrize("value,reason", [
+    ("blue", "case or spacing mismatch"),
+    ("PRIVATE_LABEL", "absent from retrieved text"),
+    ("", "empty value"),
+    ("West", "outside quotes"),
+])
+def test_text_mismatch_reasons_are_safe(value, reason):
+    from src.generation.evidence import TextCitationError
+
+    draft, docs = chart_fixture(value)
+    draft.citations[0].quote = "Its color is Blue."
+    with pytest.raises(TextCitationError) as caught:
+        validated(draft, docs, ["chart.png"])
+    assert caught.value.reason == reason
+    assert "PRIVATE_LABEL" not in str(caught.value)
+
+
+def test_only_visual_text_mismatch_allows_one_correction(monkeypatch):
+    from src.generation import evidence as module
+
+    bad, docs = chart_fixture("PRIVATE")
+    docs[0]["visual"] = False
+
+    def respond(model, prompt, context, schema, history):
+        history.append({"schema": "Draft"})
+        return bad
+
+    monkeypatch.setattr(module, "ask_model", respond)
+    receipts = []
+    with pytest.raises(module.TextCitationError):
+        module.checked_draft("Question", {}, docs, ["chart.png"], receipts)
+    assert len(receipts) == 1 and "PRIVATE" not in repr(receipts)
+
+
+def test_visual_receipts_require_verdict_and_at_most_one_correction():
+    from scripts.check_intelligence import verify_calls
+
+    def item(schema, **extra):
+        model = GROQ_VISION if schema == "Visual" else GROQ
+        return dict(provider="groq", requested=model, returned=model,
+                    http=200, validated=True, schema=schema, **extra)
+
+    visual = item("Visual")
+    rejected = item("Draft", grounded=False, field="values")
+    draft = item("Draft", numeric_check="passed")
+    review = item("Verdict")
+    verify_calls([visual, draft, review], visual=True)
+    verify_calls([visual, rejected, draft, review], visual=True)
+    verify_calls([rejected, draft, review], visual=False)
+    for invalid in ([visual, rejected, draft], [visual, draft, draft, review],
+                    [visual, rejected, rejected, draft, review]):
+        with pytest.raises(AssertionError):
+            verify_calls(invalid, visual=True)
