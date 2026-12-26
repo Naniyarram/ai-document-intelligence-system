@@ -222,7 +222,9 @@ def read_pages(path, ext):
             )
             for i, page in enumerate(pdf):
                 text = page.get_text("text", sort=True).strip()
-                visual = bool(page.get_images()) or not text
+                visual = bool(page.get_images()) or not text or (
+                    os.getenv("MAKE_PREVIEWS") == "1" and bool(page.get_drawings())
+                )
                 grids = []
                 if text and page.get_drawings():
                     for table in page.find_tables().tables:
@@ -280,7 +282,8 @@ def read_pages(path, ext):
         preview = False
         visual = bool(page.image_bytes)
         if visual:
-            if os.getenv("MAKE_PREVIEWS") == "1" and previews < 3:
+            if os.getenv("MAKE_PREVIEWS") == "1":
+                check(previews < 3, "Split the document into files with at most three visual pages.")
                 from PIL import Image
 
                 with Image.open(io.BytesIO(page.image_bytes)) as frame:

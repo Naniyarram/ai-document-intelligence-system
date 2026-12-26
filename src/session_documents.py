@@ -134,7 +134,7 @@ class Workspace(DocumentPipeline):
     def upload(self, name, mime, data, progress=lambda message: None, *, vision=None):
         # Never hold the local model lock while waiting for an external provider.
         prepared = None
-        if vision:
+        if vision or os.getenv("SESSION_AI") == "1":
             with exclusive():
                 self.touch()
                 check(
@@ -145,8 +145,11 @@ class Workspace(DocumentPipeline):
                 progress("Reading the document and checking visual pages.")
                 prepared = parse(name, mime, data, previews=True)
             for page in prepared:
-                if "image_bytes" in page:
+                if page["metadata"].get("ocr") or "image_bytes" in page:
+                    check(vision is not None, "Visual analysis is required for this file.")
+                    check("image_bytes" in page, "Missing visual preview.")
                     vision(page)
+                    check(page["metadata"].get("vision"), "Missing visual analysis.")
             check(
                 sum(len(p["text"]) for p in prepared) <= 60000, "Too much visual text."
             )

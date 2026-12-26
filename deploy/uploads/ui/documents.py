@@ -74,7 +74,7 @@ def sidebar():
     st.caption(f"Temporary session · expires after {TTL // 60} minutes of inactivity.")
     st.caption("Use non-sensitive documents. Search and OCR run locally.")
     if AI:
-        st.caption("AI questions use Groq and OpenRouter. Visual pages use OpenRouter.")
+        st.caption("Groq processes images with Qwen and answers questions with GPT-OSS.")
 
 
 def process(name, mime, data):
@@ -135,7 +135,7 @@ def documents():
                 "Choose a document", type=list(MIME), max_upload_size=MAX_MB
             )
             consent = not AI or st.checkbox(
-                "I agree to send the first three visual pages to OpenRouter for analysis. Remaining visual pages use local OCR only."
+                "I agree to send visual pages to Groq for analysis. Upload up to three visual pages per document."
             )
             submit = st.form_submit_button("Process document", type="primary")
         if submit:
@@ -166,7 +166,7 @@ def documents():
         )
         if AI and summary["ocr"]:
             st.caption(
-                f"{summary['visuals']} visual pages analyzed with Nemotron. Check visual interpretations against the original."
+                f"{summary['visuals']} visual pages analyzed with Qwen 3.8 27B. Check visual interpretations against the original."
             )
             for receipt in summary.get("calls", []):
                 st.text(

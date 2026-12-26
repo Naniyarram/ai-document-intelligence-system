@@ -6,6 +6,14 @@ from src.generation.model_pair import InferenceError
 from src.ingestion.guarded import InvalidUpload
 
 
+def show_receipts(receipts):
+    for r in receipts:
+        status = "schema validated"
+        if r.get("grounded") is False:
+            status = "rejected by numeric citation check"
+        st.text(f"{r['provider']} · {r['requested']} · HTTP {r['http']} · {r['schema']} {status}")
+
+
 def display(question, result):
     st.text(question)
     st.badge("Source matched" if result.sources else "Insufficient evidence")
@@ -42,7 +50,7 @@ def ask(pipe, name, mode):
     with st.form(f"question-{mode}-{'-'.join(key[1])}", clear_on_submit=True):
         question = st.text_input("Question", max_chars=320)
         consent = st.checkbox(
-            "Send this question and relevant passages to Groq and OpenRouter. Use only non-sensitive material."
+            "Send this question and relevant passages to Groq for drafting and review. Use only non-sensitive material."
         )
         submit = st.form_submit_button("Ask document", type="primary")
     if submit:
@@ -62,17 +70,11 @@ def ask(pipe, name, mode):
         except Exception:
             st.error("Could not verify the selected evidence. No answer released.")
         if key not in state.results:
-            for r in receipts:
-                st.text(
-                    f"{r['provider']} · {r['requested']} · HTTP {r['http']} · {r['schema']} validated"
-                )
+            show_receipts(receipts)
     if key in state.results:
         q, result, receipts = state.results[key]
         display(q, result)
-        for r in receipts:
-            st.text(
-                f"{r['provider']} · {r['requested']} · HTTP {r['http']} · {r['schema']} validated"
-            )
+        show_receipts(receipts)
 
 
 def render_qa(pipe, name):

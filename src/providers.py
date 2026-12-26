@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from config import Config, _get_bool, _get_int
 
+GROQ_VISION = "qwen/qwen3.8-27b"
 usage = deque(maxlen=1000)
 
 
@@ -77,7 +78,7 @@ class Provider:
             retries = 0
             if self.name == "groq":
                 body["response_format"] = {"type": "json_object"}
-                body["reasoning_effort"] = "low"
+                body["reasoning_effort"] = "none" if self.model == GROQ_VISION else "low"
                 body["temperature"] = 0
         for attempt in range(retries + 1):
             status = code = None
@@ -172,6 +173,20 @@ class Provider:
 
 class Groq(Provider):
     def payload(self, messages, schema):
+        if self.model == GROQ_VISION:
+            if schema is not None:
+                raise ProviderError("unexpected_schema_mode")
+            parts = messages[0].get("content") if len(messages) == 1 else None
+            if not (
+                isinstance(parts, list)
+                and messages[0].get("role") == "user"
+                and len(parts) == 2
+                and parts[0].get("type") == "text"
+                and parts[1].get("type") == "image_url"
+                and parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+            ):
+                raise ProviderError("one_image_required")
+            return dict(model=self.model, messages=messages, max_completion_tokens=2048)
         if any(not isinstance(m["content"], str) for m in messages):
             raise ProviderError("text_only")
         body = dict(model=self.model, messages=messages, max_completion_tokens=4096)
