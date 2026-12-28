@@ -22,6 +22,61 @@ class InferenceError(Exception):
     """Safe to show. Never interpolate provider text, request data or exception details."""
 
 
+class OutputError(InferenceError):
+    """A completed model output that failed strict decoding. No provider data in errors."""
+
+    def __init__(self, kind, field):
+        self.kind = kind
+        self.field = field
+        super().__init__(f"Model output rejected ({kind}, {field}). No answer released.")
+
+
+def structured_output(schema):
+    """Constrain shape at Groq. Enforce all bounds and types again locally."""
+    root = getattr(schema, "wire_model", schema).model_json_schema()
+
+    def shape(node):
+        if "$ref" in node:
+            return shape(root["$defs"][node["$ref"].split("/")[-1]])
+        if node["type"] == "object":
+            fields = {key: shape(value) for key, value in node["properties"].items()}
+            return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+        if node["type"] == "array":
+            return dict(type="array", items=shape(node["items"]))
+        return {k: node[k] for k in ("type", "enum") if k in node}
+
+    return dict(name=schema.__name__, schema=shape(root), strict=True)
+
+
+def unique_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise OutputError("duplicate key", "object")
+        obj[key] = value
+    return obj
+
+
+def decode_output(raw, schema):
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_keys)
+        wire = getattr(schema, "wire_model", schema)
+        parsed = wire.model_validate(data, strict=True)
+        return parsed if wire is schema else schema.from_wire(parsed)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        # Unknown keys can contain private text. Only expose known schema field names.
+        location = issue["loc"]
+        field = location[0] if location else None
+        if wire is not schema and len(location) >= 3 and isinstance(location[1], int):
+            field = location[2] if location[2] in schema.model_fields else "object"
+        elif field not in wire.model_fields:
+            field = "object"
+        raise OutputError(issue["type"], field) from None
+    except (ValueError, RecursionError):
+        raise OutputError("malformed JSON", "object") from None
+
+
 def client_for(model):
     if model not in (GROQ, GROQ_VISION):
         raise InferenceError("Unknown model")
@@ -62,7 +117,7 @@ def ask_model(model, instruction, payload, schema, receipts, image=None):
     system = (
         instruction
         + "\nReturn a single JSON object without markdown matching "
-        + json.dumps(schema.model_json_schema())
+        + json.dumps(getattr(schema, "wire_model", schema).model_json_schema())
     )
     content = json.dumps(payload, ensure_ascii=False)
     if image is not None:
@@ -79,9 +134,10 @@ def ask_model(model, instruction, payload, schema, receipts, image=None):
         raw = client.complete(
             messages,
             verify_identity=True,
+            output_schema=structured_output(schema) if model == GROQ else None,
             receipt=receipt,
         )
-        obj = schema.model_validate_json(raw)
+        obj = decode_output(raw, schema)
     except ProviderError as exc:
         details = f"{client.name} {model}: {exc}"
         if exc.status:
@@ -91,10 +147,11 @@ def ask_model(model, instruction, payload, schema, receipts, image=None):
         if exc.status in (429, 503):
             details += ". Please retry later. No result was accepted."
         raise InferenceError(details) from None
-    except ValidationError:
-        raise InferenceError(
-            f"{client.name} {model}: HTTP 200 invalid {schema.__name__} JSON"
-        ) from None
+    except OutputError as exc:
+        if model == GROQ:
+            receipts.append(dict(receipt, schema=schema.__name__, validated=False,
+                                 field=exc.field, reason=exc.kind, grounded=False))
+        raise
     receipt.update(validated=True, schema=schema.__name__)
     receipts.append(receipt)
     return obj

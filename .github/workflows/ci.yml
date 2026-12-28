@@ -63,7 +63,9 @@ jobs:
       - name: Check intelligence image offline with the real retriever
         run: |
           docker build -f deploy/intelligence/Dockerfile --build-arg BASE=docai-uploads:ci -t docai-intelligence:ci .
-          docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-intelligence:ci python -u -m scripts.check_intelligence
+          for check in check_intelligence check_user_documents evaluate_user_retrieval check_v71; do
+            docker run --rm --network none --cpus=1 --memory=2g --memory-swap=2g docai-intelligence:ci python -u -m "scripts.$check"
+          done
       - name: Exercise uploads in two independent Chromium profiles
         if: success() || (failure() && steps.upload.outcome == 'failure')
         timeout-minutes: 8
@@ -76,6 +78,16 @@ jobs:
           curl -fsS --retry 12 --retry-delay 2 --retry-connrefused http://127.0.0.1:8561/_stcore/health
           python scripts/check_upload_browser.py http://127.0.0.1:8561/ "$RUNNER_TEMP/samples"
           docker exec upload-test cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
+      - name: Check intelligence uploads, consent and isolated sessions without provider credentials
+        timeout-minutes: 8
+        run: |
+          docker run -d --name intelligence-test --cpus=1 --memory=2g --memory-swap=2g -p 127.0.0.1:8562:8501 docai-intelligence:ci
+          trap 'docker stop intelligence-test' EXIT
+          docker exec intelligence-test python -m scripts.check_user_documents --samples /tmp/intelligence
+          docker cp intelligence-test:/tmp/intelligence "$RUNNER_TEMP/intelligence"
+          curl -fsS --retry 12 --retry-delay 2 --retry-connrefused http://127.0.0.1:8562/_stcore/health
+          python scripts/check_intelligence_browser.py http://127.0.0.1:8562/ --samples "$RUNNER_TEMP/intelligence"
+          docker exec intelligence-test cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
       - run: |
           python -m pip install httpx
           docker compose up -d --no-build

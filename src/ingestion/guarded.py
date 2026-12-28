@@ -27,6 +27,8 @@ OFFICE = {
 MIME = {
     "pdf": {"application/pdf"},
     "txt": {"text/plain"},
+    "md": {"text/plain", "text/markdown", "text/x-markdown"},
+    "markdown": {"text/plain", "text/markdown", "text/x-markdown"},
     "csv": {"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"},
     "png": {"image/png"},
     "jpg": {"image/jpeg", "image/jpg"},
@@ -78,7 +80,7 @@ def validate(name, mime, data):
         )
     elif ext in OFFICE:
         check(data.startswith(b"PK\x03\x04"), "Invalid Office document.")
-    elif ext in {"txt", "csv"}:
+    elif ext in {"txt", "md", "markdown", "csv"}:
         check(
             len(data) <= 4 * MAX_CHARS
             and not data.startswith((b"%PDF-", b"PK\x03\x04")),
@@ -203,6 +205,84 @@ def frames(data, ext, budget):
             )
 
 
+def needs_preview(page, text, drawings):
+    """Skip blank pages, tiny logos and typographic rules, but include real figures."""
+    images = page.get_image_info()
+    if not text:
+        return bool(images or drawings)
+    area = page.rect.get_area()
+    import pymupdf
+
+    if any(pymupdf.Rect(image["bbox"]).get_area() >= area * 0.015 for image in images):
+        return True
+    # Short text over a raster can be a scanned page with a digital header.
+    if images and len(text) < 40:
+        return True
+    if os.getenv("MAKE_PREVIEWS") != "1":
+        return False
+    for drawing in drawings:
+        rect = drawing["rect"]
+        if rect.width >= 6 and rect.height >= 6 and (
+            drawing.get("fill") is not None or len(drawing["items"]) >= 2
+            or rect.get_area() >= area * 0.01
+        ):
+            return True
+    return False
+
+
+def pdf_text(page, drawings):
+    """Read clear two-column body text down each column. Leave grids to table detection."""
+    original = page.get_text("text", sort=True).strip()
+    if not original or len(drawings) >= 3:
+        return original
+    # Exclude images from the dictionary. Each line has a page-space bounding box.
+    import pymupdf
+    blocks = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
+    lines = []
+    for block in blocks:
+        for line in block.get("lines", []):
+            text = "".join(span["text"] for span in line["spans"]).strip()
+            if text:
+                lines.append((*line["bbox"], text))
+    if len(lines) < 6:
+        return original
+    width = page.rect.width
+    # Look for an uninterrupted gutter with repeated, vertically overlapping text.
+    for fraction in (0.5, 0.4, 0.6, 0.33, 0.67):
+        split = page.rect.x0 + width * fraction
+        left = [r for r in lines if r[2] < split - 3]
+        right = [r for r in lines if r[0] > split + 3]
+        if min(len(left), len(right)) < 3:
+            continue
+        top = min(r[1] for r in left + right)
+        bottom = max(r[3] for r in left + right)
+        header = [r for r in lines if r[3] <= top]
+        footer = [r for r in lines if r[1] >= bottom]
+        if len(header + left + right + footer) != len(lines):
+            continue
+        if max(min(r[1] for r in col) for col in (left, right)) >= min(
+                max(r[3] for r in col) for col in (left, right)):
+            continue
+        if any(sum(any(c.isalpha() for c in r[4]) for r in col) < 3 for col in (left, right)):
+            continue
+        return "\n\n".join(
+            "\n".join(r[4] for r in sorted(group, key=lambda r: (r[1], r[0])))
+            for group in (header, left, right, footer) if group
+        )
+    return original
+
+
+def pdf_tables(page):
+    # PyMuPDF 2.3 otherwise loads a second ONNX model in the isolated parser.
+    import inspect
+    import pymupdf
+    detector = getattr(getattr(pymupdf, "table", None), "find_tables", page.find_tables)
+    options = {"use_layout": False} if "use_layout" in inspect.signature(detector).parameters else {}
+    finder = page.find_tables(**options)
+    check(finder is not None, "Table extraction failed. Try exporting this page as a simpler PDF.")
+    return finder.tables
+
+
 def read_pages(path, ext):
     from src.ingestion.document_loader import DocumentLoader, DocumentPage
     from src.ingestion.vlm_handler import VLMHandler
@@ -216,24 +296,29 @@ def read_pages(path, ext):
 
         pages = []
         with pymupdf.open(path) as pdf:
+            check(not pdf.needs_pass, "Password-protected PDF. Upload an unlocked copy.")
             check(
-                pdf.is_pdf and not pdf.needs_pass and 0 < len(pdf) <= MAX_PAGES,
+                pdf.is_pdf and 0 < len(pdf) <= MAX_PAGES,
                 "Choose an unlocked PDF with at most 15 pages.",
             )
             for i, page in enumerate(pdf):
-                text = page.get_text("text", sort=True).strip()
-                visual = bool(page.get_images()) or not text or (
-                    os.getenv("MAKE_PREVIEWS") == "1" and bool(page.get_drawings())
-                )
+                drawings = page.get_drawings()
+                text = pdf_text(page, drawings)
+                visual = needs_preview(page, text, drawings)
                 grids = []
-                if text and page.get_drawings():
-                    for table in page.find_tables().tables:
+                if text and len(drawings) >= 3:
+                    for table in pdf_tables(page):
+                        if grids:
+                            grids.append("")
                         grids.extend(
                             " | ".join(str(v or "") for v in row)
                             for row in table.extract()
                         )
                 if grids:
-                    text += "\n" + "\n".join(grids)
+                    text += "\n\n" + "\n".join(grids)
+                if visual and os.getenv("MAKE_PREVIEWS") == "1":
+                    check(sum(bool(p.image_bytes) for p in pages) < 3,
+                          "Split the document into files with at most three visual pages.")
                 pages.append(
                     DocumentPage(
                         "document",
@@ -264,9 +349,21 @@ def read_pages(path, ext):
                 )
             finally:
                 book.close()
+        if ext in ("md", "markdown"):
+            # Parse as UTF-8 text. Never render embedded HTML or fetch linked assets.
+            ext = "txt"
+            path = path.rename(path.with_suffix(".txt"))
         if ext in ("txt", "csv"):
             path.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
         pages = loader.load(str(path))
+        if path.suffix == ".txt":
+            heading = ""
+            for part in pages:
+                first = part.text.splitlines()[0]
+                if re.match(r"^#{1,6}\s+\S", first):
+                    heading = first[:160]
+                if heading:
+                    part.section_title = heading
         number = max((p.page_number for p in pages), default=-1) + 1
         for index, (kind, data) in enumerate(media, 1):
             for image in frames(data, kind, budget):

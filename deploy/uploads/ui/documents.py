@@ -72,55 +72,65 @@ def sidebar():
             s.clear()
             st.rerun()
     st.caption(f"Temporary session · expires after {TTL // 60} minutes of inactivity.")
-    st.caption("Use non-sensitive documents. Search and OCR run locally.")
+    st.caption("Use non-sensitive documents. Search and OCR run locally. Keep this tab open. Reloading starts a new session.")
     if AI:
         st.caption("Groq processes images with Qwen and answers questions with GPT-OSS.")
 
 
-def process(name, mime, data):
+def process(files, consent):
+    """Keep each successful upload even if a later file in the batch fails."""
     s = st.session_state
+    if len(files) > MAX_DOCS - len(s.pipeline.collection_ids):
+        st.warning("Too many files for the remaining slots. Remove some or clear the session.")
+        return
     if time.monotonic() - s.get("last_upload", -10) < 2:
-        st.warning("Please wait a moment before uploading another document.")
+        st.warning("Please wait a moment before submitting another batch.")
         return
     s.last_upload = time.monotonic()
-    with st.status("Processing document", expanded=True) as status:
-        try:
-            if AI:
-                from src.generation.evidence import analyze_visual
-                from src.generation.model_pair import InferenceError
+    failures = []
+    added = []
+    for position, (name, mime, data) in enumerate(files, 1):
+        with st.status(f"Processing document {position} of {len(files)}", expanded=True) as status:
+            try:
+                if AI:
+                    from src.generation.evidence import analyze_visual
+                    from src.generation.model_pair import InferenceError
 
-                receipts = []
-                try:
-                    summary = s.pipeline.upload(
-                        name,
-                        mime,
-                        data,
-                        status.write,
-                        vision=lambda page: analyze_visual(page, receipts),
-                    )
+                    receipts = []
+
+                    def analyze(page):
+                        if not consent:
+                            raise InvalidUpload(
+                                "Visual pages detected. Confirm Groq image processing and submit again."
+                            )
+                        analyze_visual(page, receipts)
+
+                    try:
+                        summary = s.pipeline.upload(name, mime, data, status.write, vision=analyze)
+                    except InferenceError as exc:
+                        failures.append((position, f"Vision verification failed. {exc}"))
+                        status.update(label="Vision verification failed", state="error")
+                        continue
                     summary["calls"] = receipts
-                except InferenceError as exc:
-                    status.update(
-                        label="Vision verification failed", state="error", expanded=True
-                    )
-                    st.error(str(exc))
-                    return
-            else:
-                s.pipeline.upload(name, mime, data, status.write)
-        except InvalidUpload as exc:
-            status.update(label="Document rejected", state="error", expanded=True)
-            st.error(str(exc))
-            return
-        except Exception:
-            status.update(label="Processing failed", state="error", expanded=True)
-            st.error(
-                "Could not index this document. Try a smaller file or retry later."
-            )
-            return
-        s.active_doc = name
+                else:
+                    s.pipeline.upload(name, mime, data, status.write)
+            except InvalidUpload as exc:
+                failures.append((position, str(exc)))
+                status.update(label="Document rejected", state="error")
+                continue
+            except Exception:
+                failures.append((position, "Indexing failed. Retry with a smaller file or clear the session."))
+                status.update(label="Processing failed", state="error")
+                continue
+            added.append(name)
+            status.update(label="Document ready", state="complete")
+    if added:
+        s.active_doc = added[-1]
         s.upload_number += 1
-        status.update(label="Document ready", state="complete")
-    st.rerun()
+        s.upload_errors = failures
+        st.rerun()
+    for position, reason in failures:
+        st.error(reason if len(files) == 1 else f"File {position}: {reason}")
 
 
 def documents():
@@ -129,30 +139,35 @@ def documents():
     st.caption(
         f"Up to {MAX_DOCS} files per session, {MAX_MB} MiB each. PDFs up to 15 pages. English OCR."
     )
+    for position, reason in s.pop("upload_errors", []):
+        st.error(f"File {position}: {reason} Other successful uploads are still available.")
     if len(s.pipeline.collection_ids) < MAX_DOCS:
-        with st.form(f"upload-{s.upload_number}", clear_on_submit=True):
-            file = st.file_uploader(
-                "Choose a document", type=list(MIME), max_upload_size=MAX_MB
+        remaining = MAX_DOCS - len(s.pipeline.collection_ids)
+        st.caption(f"{remaining} slots available. Use distinct names. Select files together or add them individually.")
+        with st.form(f"upload-{s.upload_number}", clear_on_submit=False):
+            files = st.file_uploader(
+                "Choose documents", type=list(MIME), max_upload_size=MAX_MB,
+                accept_multiple_files=True
             )
             consent = not AI or st.checkbox(
                 "I agree to send visual pages to Groq for analysis. Upload up to three visual pages per document."
             )
             submit = st.form_submit_button("Process document", type="primary")
         if submit:
-            if not consent:
-                st.warning("Review the processing notice before uploading.")
-            elif file is None:
+            if not files:
                 st.warning("Choose a document first.")
-            elif file.name == SAMPLE.name:
-                st.warning("This name is reserved for the sample. Rename the file.")
+            elif any(f.name == SAMPLE.name for f in files):
+                st.warning("One filename is reserved for the sample. Rename that file and try again.")
+            elif len(files) > remaining:
+                st.warning(f"Select at most {remaining} more files or clear the session.")
             else:
-                process(file.name, file.type, file.getvalue())
+                process([(f.name, f.type, f.getvalue()) for f in files], consent)
         if SAMPLE.name not in s.pipeline.collection_ids and st.button(
             "Open sample agreement"
         ):
             data = SAMPLE.read_bytes()
             validate_file(SAMPLE.name, data)
-            process(SAMPLE.name, "text/plain", data)
+            process([(SAMPLE.name, "text/plain", data)], False)
     else:
         st.info("Clear the session to process more documents.")
     if s.active_doc:

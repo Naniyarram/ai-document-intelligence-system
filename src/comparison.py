@@ -93,6 +93,12 @@ def search(pipe, names, question, *, reranker=None, top_k=2):
         ):
             raise ValueError("Reranked evidence unavailable")
         for hit in hits:
-            hit["metadata"]["source_file"] = name
+            meta = hit["metadata"]
+            if reranker is not None:
+                uid = pipe.collection_ids[name]
+                if meta.get("source_file") != uid:
+                    raise ValueError("Search returned evidence outside the selected document.")
+                meta["document_id"] = uid
+            meta["source_file"] = name
             evidence.append(hit)
     return evidence

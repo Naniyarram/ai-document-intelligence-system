@@ -281,7 +281,7 @@ def test_corrected_comparison_still_needs_groq_review(monkeypatch):
     monkeypatch.setattr(module, "passages", lambda *args: documents)
     monkeypatch.setattr(module, "ask_model", review_unavailable)
     with pytest.raises(InferenceError, match="Review unavailable"):
-        module.answer(None, selected, "Compare both invoice totals.", receipts)
+        module.answer_v7(None, selected, "Compare both invoice totals.", receipts)
     assert receipts[0]["grounded"] is False
     assert receipts[1]["numeric_check"] == "passed"
 
