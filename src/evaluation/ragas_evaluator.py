@@ -89,7 +89,6 @@ class RAGAsEvaluator:
         contexts_list = []
 
         for i, question in enumerate(questions):
-            logger.info(f"  Evaluating question {i+1}/{len(questions)}: {question[:50]}...")
 
             # Run the query pipeline
             result = self.pipeline.query(

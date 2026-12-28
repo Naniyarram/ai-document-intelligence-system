@@ -1,3 +1,4 @@
+from src.telemetry import timed
 # pipeline.py — Main Pipeline Orchestrator
 #
 # Connects all 6 stages:
@@ -39,6 +40,7 @@ class DocumentPipeline:
         self.progress_callback = progress_callback or (lambda step, pct: None)
 
         # Lazy-loaded components — created only when first used
+        self.collection_ids = {}
         self._loader    = None
         self._vlm       = None
 
@@ -99,6 +101,7 @@ class DocumentPipeline:
 
     # STAGE 1-4: Index a Document
 
+    @timed("ingest")
     def index(self, file_path: str, original_filename: str = None) -> dict:
         """
         Full ingestion pipeline: Load -> VLM -> Chunk -> Embed -> Store.
@@ -127,7 +130,7 @@ class DocumentPipeline:
         self._normalize_page_sources(pages, filename)
         logger.info(f"Loaded {len(pages)} pages from {filename}")
 
-        visual_pages = [p for p in pages if p.content_type in ("image", "scanned")]
+        visual_pages = [p for p in pages if p.image_bytes]
         table_pages  = [p for p in pages if p.content_type == "table"]
 
         # Stage 2: Process visual pages with VLM (charts, diagrams, scans)
@@ -142,13 +145,14 @@ class DocumentPipeline:
         chunks = self.chunker.chunk(pages)
         logger.info(f"Created {len(chunks)} chunks for {filename}")
 
-        # Store chunks in memory for BM25 retrieval
-        self.all_chunks[filename] = chunks
+        if not chunks:
+            raise ValueError("No readable content found")
 
         # Stage 4: Embed chunks and store in ChromaDB
         self.progress_callback("Embedding and indexing...", 75)
         num_indexed = self.embedder.index(chunks, collection_name=filename)
 
+        self.all_chunks[filename] = chunks
         elapsed = round(time.time() - start, 2)
         summary = {
             "filename":            filename,
@@ -172,20 +176,11 @@ class DocumentPipeline:
 
     def _process_visual_pages(self, pages: list) -> list:
         """Run VLM or OCR on image/scanned pages, pass others through unchanged."""
-        processed = []
-        for page in pages:
-            if page.content_type in ("image", "scanned") and page.image_bytes:
-                if self.vlm:
-                    page = self.vlm.process(page)
-                elif self.ocr.available:
-                    page.text = self.ocr.extract(page.image_bytes)
-                    page.metadata["ocr_processed"] = True
-            processed.append(page)
-        return processed
-
+        return self.vlm.process_batch(pages)
 
     # STAGE 5-6: Query
 
+    @timed("query")
     def query(
         self,
         question: str,
@@ -255,10 +250,13 @@ class DocumentPipeline:
         retriever = HybridRetriever(embedder=self.embedder, chunks=chunks)
         retrieved = retriever.retrieve(
             query=question,
-            collection_name=collection_name,
+            collection_name=self.collection_ids.get(collection_name, collection_name),
             top_k=Config.RERANKER_TOP_K,
         )
 
+        if collection_name in self.collection_ids:
+            for hit in retrieved:
+                hit["metadata"]["source_file"] = collection_name
         if not retrieved:
             return {
                 "answer": (
@@ -287,6 +285,8 @@ class DocumentPipeline:
             anomalies = self.extractor.detect_anomalies(retrieved)
 
         return {
+            "provider": self.llm.client.name,
+            "reason": llm_response.get("reason"),
             "answer":              llm_response["answer"],
             "sources":             llm_response["sources"],
             "model":               llm_response.get("model"),
@@ -374,7 +374,7 @@ class DocumentPipeline:
 
     def remove_document(self, filename: str):
         """Remove a document from both ChromaDB and in-memory state."""
-        self.embedder.delete_collection(filename)
+        self.embedder.delete_collection(self.collection_ids.pop(filename, filename))
         self.indexed_documents.pop(filename, None)
         self.all_chunks.pop(filename, None)
         logger.info(f"Removed document: {filename}")

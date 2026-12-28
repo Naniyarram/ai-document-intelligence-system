@@ -1,0 +1,20 @@
+{
+  "documents": {
+    "order": "Purchase order PO-714 from Cedar Tools requests 12 hammers.",
+    "invoice": "Invoice INV-782 from Cedar Tools bills 14 hammers.",
+    "table": "Part | Quantity | Price\nHammer | 14 | USD 35\nSaw | 9 | USD 77",
+    "scan": "Delivery receipt DR-902 lists 12 hammers.",
+    "chart": "West sales 83 units",
+    "terms": "The payment deadline is thirty days after delivery."
+  },
+  "cases": [
+    ["text","What is the payment deadline?",["terms"],"thirty days after delivery"],
+    ["identifier","Who issued INV-782?",["invoice"],"Cedar Tools"],
+    ["table","What is the Hammer price?",["table"],"USD 35"],
+    ["scan","What is the delivery receipt number?",["scan"],"DR-902"],
+    ["chart","How many units are shown for West sales?",["chart"],"83"],
+    ["multi","How many hammers were requested and billed?",["order","invoice"],"12 and 14"],
+    ["absent","What is the aircraft registration?",[],""],
+    ["citation","Which purchase order requests hammers?",["order"],"PO-714"]
+  ]
+}

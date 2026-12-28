@@ -1,0 +1,12 @@
+# Build on the tested upload image. Supply its immutable registry digest at release time.
+ARG BASE=docai-uploads:ci
+FROM ${BASE}
+WORKDIR /app
+COPY --chmod=644 deploy/intelligence/app.py /app/
+COPY --chmod=644 deploy/intelligence/questions.py deploy/uploads/ui/documents.py /app/ui/
+COPY --chmod=644 src/providers.py src/comparison.py src/session_documents.py /app/src/
+COPY --chmod=644 src/ingestion/guarded.py /app/src/ingestion/
+COPY --chmod=644 src/generation/evidence.py src/generation/model_pair.py /app/src/generation/
+COPY --chmod=644 scripts/check_intelligence.py /app/scripts/
+ENV SESSION_AI=1 ENABLE_LOCAL_LLM_FALLBACK=false TEXT_TIMEOUT=45 VISION_TIMEOUT=65 MODEL_CALLS_PER_MINUTE=12
+USER appuser

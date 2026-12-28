@@ -1,0 +1,250 @@
+"""One in-memory Chroma client per replica. Only the session object holds document handles."""
+
+import os
+import time
+from contextlib import contextmanager
+from threading import Lock, Thread
+from uuid import uuid4
+
+from pipeline import DocumentPipeline
+from src.embeddings.embedder import Embedder
+from src.ingestion.document_loader import DocumentPage
+from src.ingestion.guarded import InvalidUpload, MAX_DOCS, check, parse
+from src.retrieval.hybrid_retriever import HybridRetriever
+
+TTL = min(3600, max(60, int(os.getenv("SESSION_TTL_SECONDS", "900"))))
+MAX_COLLECTIONS = 24
+model_lock = Lock()
+
+
+class MemoryEmbedder(Embedder):
+    inference_batch_size = 4
+
+    def _init_chroma(self):
+        import chromadb
+        from chromadb.config import Settings
+
+        return chromadb.EphemeralClient(settings=Settings(anonymized_telemetry=False))
+
+
+@contextmanager
+def exclusive():
+    check(
+        model_lock.acquire(timeout=4),
+        "Another file is processing. Please try again shortly.",
+    )
+    try:
+        yield
+    finally:
+        model_lock.release()
+
+
+class Resources:
+    def __init__(self):
+        self.encoder = None
+        self.reranker = None
+        self.sessions = {}
+        self.pending = set()
+
+    def models(self):
+        if self.encoder is None:
+            from sentence_transformers import SentenceTransformer, CrossEncoder
+
+            encoder = MemoryEmbedder()
+            ranker = HybridRetriever(encoder, []).reranker
+            if not isinstance(encoder.model, SentenceTransformer) or not isinstance(
+                ranker, CrossEncoder
+            ):
+                raise RuntimeError("Required local models unavailable")
+            self.encoder, self.reranker = encoder, ranker
+        return self.encoder
+
+    def discard(self, uid):
+        self.pending.add(uid)
+        self.cleanup()
+
+    def cleanup(self):
+        if not self.pending:
+            return
+        client = self.encoder.chroma_client
+        try:
+            existing = {c.name for c in client.list_collections()}
+            for uid in list(self.pending):
+                for name in (uid, self.encoder._staging_collection_name(uid)):
+                    if name in existing:
+                        client.delete_collection(name)
+                self.pending.remove(uid)
+        except Exception:
+            # Retry during the next sweep. Keep failed removals in the capacity count.
+            import logging
+
+            logging.warning("Vector removal deferred")
+
+    def sweep(self):
+        for session in list(self.sessions.values()):
+            if time.monotonic() - session.last_used >= TTL:
+                session.clear()
+        self.cleanup()
+
+    def run(self):
+        while True:
+            time.sleep(30)
+            with model_lock:
+                self.sweep()
+
+
+resources = Resources()
+
+
+def start_sweeper():
+    Thread(target=resources.run, name="expire-documents", daemon=True).start()
+
+
+class Workspace(DocumentPipeline):
+    def __init__(self, pool=resources):
+        super().__init__()
+        self.owner = uuid4().hex
+        self.pool = pool
+        self.last_used = time.monotonic()
+        self.expired = False
+        self.results, self.records, self.reviews = {}, {}, {}
+
+    def touch(self):
+        if self.expired or time.monotonic() - self.last_used >= TTL:
+            self.clear()
+            raise InvalidUpload("Session expired. Open a document to start again.")
+        self.last_used = time.monotonic()
+
+    def clear(self):
+        self.expired = True
+        self.pool.sessions.pop(self.owner, None)
+        for uid in list(self.collection_ids.values()):
+            self.pool.discard(uid)
+        for group in (
+            self.collection_ids,
+            self.all_chunks,
+            self.indexed_documents,
+            self.results,
+            self.records,
+            self.reviews,
+        ):
+            group.clear()
+        self.reset_conversation()
+
+    def upload(self, name, mime, data, progress=lambda message: None, *, vision=None):
+        # Never hold the local model lock while waiting for an external provider.
+        prepared = None
+        if vision or os.getenv("SESSION_AI") == "1":
+            with exclusive():
+                self.touch()
+                check(
+                    len(self.collection_ids) < MAX_DOCS
+                    and name not in self.collection_ids,
+                    "Check document count and name.",
+                )
+                progress("Reading the document and checking visual pages.")
+                prepared = parse(name, mime, data, previews=True)
+            for page in prepared:
+                if page["metadata"].get("ocr") or "image_bytes" in page:
+                    check(vision is not None, "Visual analysis is required for this file.")
+                    check("image_bytes" in page, "Missing visual preview.")
+                    vision(page)
+                    check(page["metadata"].get("vision"), "Missing visual analysis.")
+            check(
+                sum(len(p["text"]) for p in prepared) <= 60000, "Too much visual text."
+            )
+        with exclusive():
+            self.pool.sweep()
+            self.touch()
+            check(
+                len(self.collection_ids) < MAX_DOCS,
+                "Document limit reached. Clear the session first.",
+            )
+            check(
+                name not in self.collection_ids,
+                "A file with this name is already open. Rename it or clear the session.",
+            )
+            count = sum(
+                len(item.collection_ids) for item in self.pool.sessions.values()
+            )
+            check(
+                count + len(self.pool.pending) < MAX_COLLECTIONS,
+                "The demo is busy. Try again later.",
+            )
+            progress("Validating and reading the file. Image text uses local OCR.")
+            uid = uuid4().hex
+            pages = [
+                DocumentPage(uid, **p) for p in (prepared or parse(name, mime, data))
+            ]
+            progress("Splitting the document into searchable passages.")
+            # Keep rows together where possible, without feeding an entire sheet to one embedding.
+            for page in pages:
+                if len(page.text) > 1200 and page.content_type in (
+                    "table",
+                    "spreadsheet_row",
+                ):
+                    page.metadata["is_table"] = True
+                    page.content_type = "text"
+            chunks = self.chunker.chunk(pages)
+            check(0 < len(chunks) <= 128, "Use a shorter document with readable text.")
+            progress("Generating embeddings and indexing the passages.")
+            self._embedder = self.pool.models()
+            try:
+                indexed = self.embedder.index(chunks, uid)
+                check(indexed == len(chunks), "Indexing did not finish. Try again.")
+            except BaseException:
+                self.pool.discard(uid)
+                raise
+            for chunk in chunks:
+                chunk.source_file = name
+            self.all_chunks[name] = chunks
+            self.collection_ids[name] = uid
+            self.indexed_documents[name] = {
+                "pages": len(pages),
+                "chunks": indexed,
+                "ocr": sum(p.metadata.get("ocr", False) for p in pages),
+                "visuals": sum(bool(p.metadata.get("vision")) for p in pages),
+                "tables": sum(
+                    p.content_type in ("table", "spreadsheet_row")
+                    or p.metadata.get("is_table", False)
+                    for p in pages
+                ),
+            }
+            self.pool.sessions[self.owner] = self
+            self.last_used = time.monotonic()
+            return self.indexed_documents[name]
+
+    def query(self, question, collection_name, mode="qa"):
+        if os.getenv("SESSION_AI") == "1":
+            raise InvalidUpload("Use the verified document question workflow.")
+        # The public question view already holds model_lock.
+        self.touch()
+        check(collection_name in self.collection_ids, "Select an open document.")
+        check(0 < len(question.strip()) <= 320, "Use a short question.")
+        uid = self.collection_ids[collection_name]
+        chunks = self.all_chunks[collection_name]
+        retriever = HybridRetriever(self.embedder, chunks, reranker=self.pool.reranker)
+        hits = retriever.retrieve(question, uid, top_k=5, fusion="rrf")
+        check(hits and all("reranker_score" in h for h in hits), "Search unavailable.")
+        for hit in hits:
+            hit["metadata"]["source_file"] = collection_name
+        answer = self.llm._build_grounded_fallback_answer(question, hits, mode)
+        # Cite only lines that were actually selected. Never generate an unsupported answer.
+        excerpts = []
+        sources = []
+        for line in answer.splitlines():
+            if not line.startswith("• "):
+                continue
+            quote = line[2:].removesuffix("...").strip()
+            match = next((hit for hit in hits if quote and quote in hit["text"]), None)
+            if match:
+                page = match["metadata"]["page_number"]
+                excerpts.append(f"• {quote}  [Page {page + 1}]")
+                sources.append(match)
+        return dict(
+            answer="\n".join(excerpts),
+            sources=self.llm._extract_sources(sources),
+            model="local-fallback",
+            reason="disabled",
+            retrieval={"ranked_passages": len(hits), "cited_excerpts": len(excerpts)},
+        )

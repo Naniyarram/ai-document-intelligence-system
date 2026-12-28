@@ -1,0 +1,17 @@
+{
+  "fixture": "chart-v1",
+  "provider": "openrouter",
+  "model": "nvidia/nemotron-3.5-super-vl:free",
+  "correct": null,
+  "outcome": "server",
+  "latency_ms": 624.7,
+  "attempts": [
+    {
+      "provider": "openrouter",
+      "model": "nvidia/nemotron-3.5-super-vl:free",
+      "attempt": 0,
+      "outcome": "server",
+      "latency_ms": 602.81
+    }
+  ]
+}

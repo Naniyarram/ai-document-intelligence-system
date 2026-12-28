@@ -1,0 +1,19 @@
+{
+  "fixture": "text-v1",
+  "provider": "openrouter",
+  "model": "google/gemma-4-31b-it:free",
+  "correct": true,
+  "outcome": "ok",
+  "latency_ms": 1220.55,
+  "attempts": [
+    {
+      "provider": "openrouter",
+      "model": "google/gemma-4-31b-it:free",
+      "attempt": 0,
+      "outcome": "ok",
+      "prompt_tokens": 30,
+      "completion_tokens": 9,
+      "latency_ms": 1219.56
+    }
+  ]
+}

@@ -1,21 +1,42 @@
-# ─────────────────────────────────────────────────────────
-# docker-compose.yml
-#
-# Easiest way to run with Docker:
-#   docker-compose up
-#
-# Make sure your .env file exists before running.
-# ─────────────────────────────────────────────────────────
-
-version: "3.8"
+x-app: &app
+  build: .
+  image: document-platform:dev
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    CHROMA_HOST: chroma
+    NO_PROXY: localhost,127.0.0.1,chroma,redis
+    no_proxy: localhost,127.0.0.1,chroma,redis
+    STORE_DIR: /app/data/store
+    LOCAL_HASH_EMBEDDINGS: ${LOCAL_HASH_EMBEDDINGS:-1}
+    DISABLE_RERANKER: ${DISABLE_RERANKER:-1}
+    REQUIRE_WORKSPACE: "true"
+  volumes: [documents:/app/data/store]
+  depends_on: [redis, chroma]
+  restart: unless-stopped
 
 services:
-  doc-intelligence:
-    build: .
-    ports:
-      - "8501:8501"        # Streamlit UI accessible at http://localhost:8501
-    env_file:
-      - .env               # Loads OPENROUTER_API_KEY and other settings
-    volumes:
-      - ./data:/app/data   # Persist ChromaDB index across container restarts
-    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [queue:/data]
+  chroma:
+    image: chromadb/chroma:1.5.9
+    volumes: [vectors:/data]
+  api:
+    <<: *app
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    ports: ["127.0.0.1:8080:8080"]
+  worker:
+    <<: *app
+    command: ["python", "-m", "celery", "-A", "src.jobs:app", "worker", "--concurrency=1"]
+    stop_grace_period: 5m
+  ui:
+    <<: *app
+    ports: ["127.0.0.1:8501:8501"]
+volumes:
+  documents:
+  queue:
+  vectors:

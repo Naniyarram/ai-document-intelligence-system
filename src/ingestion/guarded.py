@@ -1,0 +1,402 @@
+"""Bounded parsing for anonymous uploads on Linux. Never use a client filename as a path."""
+
+import csv
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
+
+MB = 1024**2
+MAX_MB = min(10, max(1, int(os.getenv("MAX_UPLOAD_MB", "5"))))
+MAX_DOCS = min(5, max(1, int(os.getenv("MAX_DOCUMENTS", "3"))))
+MAX_PAGES = 15
+MAX_CHARS = 60000
+TIMEOUT = min(120, max(5, int(os.getenv("PARSE_SECONDS", "75"))))
+OFFICE = {
+    "docx": "word/document.xml",
+    "pptx": "ppt/presentation.xml",
+    "xlsx": "xl/workbook.xml",
+}
+MIME = {
+    "pdf": {"application/pdf"},
+    "txt": {"text/plain"},
+    "csv": {"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"},
+    "png": {"image/png"},
+    "jpg": {"image/jpeg", "image/jpg"},
+    "jpeg": {"image/jpeg", "image/jpg"},
+    "tiff": {"image/tiff", "image/x-tiff"},
+    "tif": {"image/tiff", "image/x-tiff"},
+}
+for key, kind in zip(
+    OFFICE,
+    ("wordprocessingml.document", "presentationml.presentation", "spreadsheetml.sheet"),
+):
+    MIME[key] = {"application/vnd.openxmlformats-officedocument." + kind}
+
+
+class InvalidUpload(ValueError):
+    """Only messages from this class are safe to display."""
+
+
+def check(ok, message):
+    if not ok:
+        raise InvalidUpload(message)
+
+
+def validate(name, mime, data):
+    check(
+        isinstance(name, str)
+        and 1 <= len(name) <= 128
+        and name == name.strip()
+        and not name.startswith(".")
+        and ".." not in name
+        and not any(
+            c in '/\\:*?"<>|' or unicodedata.category(c).startswith("C") for c in name
+        ),
+        "Use a simple filename without folder names or special characters.",
+    )
+    ext = Path(name).suffix[1:].lower()
+    check(ext in MIME, "Unsupported format. Choose a listed document type.")
+    check(0 < len(data) <= MAX_MB * MB, f"Choose a nonempty file up to {MAX_MB} MiB.")
+    declared = (mime or "").split(";")[0].strip().lower()
+    # Some browsers have no MIME mapping for Office or TIFF. Always verify the bytes too.
+    check(
+        declared in MIME[ext] | {"", "application/octet-stream"},
+        "File type and extension disagree.",
+    )
+    if ext == "pdf":
+        check(
+            data.startswith(b"%PDF-") and b"%%EOF" in data[-2048:],
+            "Invalid or incomplete PDF.",
+        )
+    elif ext in OFFICE:
+        check(data.startswith(b"PK\x03\x04"), "Invalid Office document.")
+    elif ext in {"txt", "csv"}:
+        check(
+            len(data) <= 4 * MAX_CHARS
+            and not data.startswith((b"%PDF-", b"PK\x03\x04")),
+            "Use a smaller UTF-8 text document.",
+        )
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeError:
+            raise InvalidUpload("Save the text as UTF-8.") from None
+        check(
+            text.strip()
+            and len(text) <= MAX_CHARS
+            and not re.search(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]", text),
+            "Invalid, blank or overly long text.",
+        )
+        if ext == "csv":
+            try:
+                rows = csv.reader(io.StringIO(text), strict=True)
+                header = next(rows)
+                check(1 <= len(header) <= 60 and any(header), "Invalid CSV header.")
+                for i, row in enumerate(rows):
+                    check(
+                        i < 1000 and (not row or len(row) == len(header)),
+                        "Check CSV columns and row count.",
+                    )
+            except (StopIteration, csv.Error):
+                raise InvalidUpload("Malformed CSV.") from None
+    return ext
+
+
+def office_parts(path, ext):
+    from xml.etree import ElementTree as ET
+
+    with ZipFile(path) as archive:
+        members = archive.infolist()
+        names = set(archive.namelist())
+        check(
+            len(members) == len(names) <= 512
+            and sum(m.file_size for m in members) <= 20 * MB
+            and OFFICE[ext] in names
+            and "[Content_Types].xml" in names,
+            "Invalid or oversized Office archive.",
+        )
+        images = []
+        for entry in members:
+            name = entry.filename
+            lower = name.lower()
+            check(
+                not (
+                    entry.flag_bits & 1
+                    or name.startswith("/")
+                    or "\\" in name
+                    or ".." in PurePosixPath(name).parts
+                    or "vbaproject" in lower
+                    or "/embeddings/" in lower
+                    or "/activex/" in lower
+                    or "/externallinks/" in lower
+                ),
+                "Encrypted or active Office content is unsupported.",
+            )
+            if lower.endswith((".xml", ".rels")):
+                xml = archive.read(entry)
+                check(
+                    b"\0" not in xml
+                    and not re.search(rb"<!\s*(?:DOCTYPE|ENTITY)", xml, re.I),
+                    "Use Office files without XML entities.",
+                )
+                if lower.endswith(".rels"):
+                    for link in ET.fromstring(xml):
+                        if link.get("TargetMode", "").lower() == "external":
+                            check(
+                                link.get("Type", "").endswith("/hyperlink"),
+                                "External media is unsupported.",
+                            )
+                if name == "[Content_Types].xml":
+                    check(b"macroenabled" not in xml.lower(), "Macros are unsupported.")
+                    check(
+                        any(
+                            e.get("PartName") == "/" + OFFICE[ext]
+                            for e in ET.fromstring(xml)
+                        ),
+                        "Office content type mismatch.",
+                    )
+            if "/media/" in lower and lower.endswith(
+                (".png", ".jpg", ".jpeg", ".tif", ".tiff")
+            ):
+                images.append(name)
+        check(len(images) <= 12, "Too many embedded images.")
+        return [(Path(n).suffix[1:].lower(), archive.read(n)) for n in sorted(images)]
+
+
+def frames(data, ext, budget):
+    from PIL import Image, ImageOps
+    from src.ingestion.document_loader import DocumentPage
+
+    expected = {
+        "jpg": "JPEG",
+        "jpeg": "JPEG",
+        "tif": "TIFF",
+        "tiff": "TIFF",
+        "png": "PNG",
+    }[ext]
+    Image.MAX_IMAGE_PIXELS = 12000000
+    with Image.open(io.BytesIO(data), formats=[expected]) as img:
+        for i in range(MAX_PAGES + 1):
+            try:
+                img.seek(i)
+            except EOFError:
+                break
+            check(
+                i < MAX_PAGES and img.width * img.height <= 12000000,
+                "Image dimensions or frame count exceed limits.",
+            )
+            budget[0] -= img.width * img.height
+            check(budget[0] >= 0, "Too many image pixels for this demo.")
+            frame = ImageOps.exif_transpose(img).convert("RGB")
+            frame.thumbnail((2600, 2600))
+            output = io.BytesIO()
+            frame.save(output, format="PNG")
+            yield DocumentPage(
+                "document", i, content_type="image", image_bytes=output.getvalue()
+            )
+
+
+def read_pages(path, ext):
+    from src.ingestion.document_loader import DocumentLoader, DocumentPage
+    from src.ingestion.vlm_handler import VLMHandler
+
+    loader = DocumentLoader()
+    budget = [30000000]
+    if ext in ("tif", "tiff", "jpg", "jpeg", "png"):
+        pages = list(frames(path.read_bytes(), ext, budget))
+    elif ext == "pdf":
+        import pymupdf
+
+        pages = []
+        with pymupdf.open(path) as pdf:
+            check(
+                pdf.is_pdf and not pdf.needs_pass and 0 < len(pdf) <= MAX_PAGES,
+                "Choose an unlocked PDF with at most 15 pages.",
+            )
+            for i, page in enumerate(pdf):
+                text = page.get_text("text", sort=True).strip()
+                visual = bool(page.get_images()) or not text or (
+                    os.getenv("MAKE_PREVIEWS") == "1" and bool(page.get_drawings())
+                )
+                grids = []
+                if text and page.get_drawings():
+                    for table in page.find_tables().tables:
+                        grids.extend(
+                            " | ".join(str(v or "") for v in row)
+                            for row in table.extract()
+                        )
+                if grids:
+                    text += "\n" + "\n".join(grids)
+                pages.append(
+                    DocumentPage(
+                        "document",
+                        i,
+                        text=text,
+                        content_type="table"
+                        if grids or loader._looks_like_table(text)
+                        else "text",
+                        image_bytes=loader._pdf_page_to_image(page) if visual else None,
+                    )
+                )
+    else:
+        media = office_parts(path, ext) if ext in OFFICE else []
+        if ext == "xlsx":
+            import openpyxl
+
+            book = openpyxl.load_workbook(
+                path, read_only=True, data_only=True, keep_links=False
+            )
+            try:
+                check(
+                    len(book.sheetnames) <= 10
+                    and all(
+                        (ws.max_row or 0) <= 1000 and (ws.max_column or 0) <= 60
+                        for ws in book
+                    ),
+                    "Sheet exceeds row or column limits.",
+                )
+            finally:
+                book.close()
+        if ext in ("txt", "csv"):
+            path.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        pages = loader.load(str(path))
+        number = max((p.page_number for p in pages), default=-1) + 1
+        for index, (kind, data) in enumerate(media, 1):
+            for image in frames(data, kind, budget):
+                image.page_number = number
+                image.section_title = f"Embedded image {index}"
+                pages.append(image)
+                number += 1
+    check(len(pages) <= 200, "Too many sections. Upload a shorter document.")
+    ocr = VLMHandler()
+    result = []
+    previews = 0
+    for page in pages:
+        preview = False
+        visual = bool(page.image_bytes)
+        if visual:
+            if os.getenv("MAKE_PREVIEWS") == "1":
+                check(previews < 3, "Split the document into files with at most three visual pages.")
+                from PIL import Image
+
+                with Image.open(io.BytesIO(page.image_bytes)) as frame:
+                    frame.thumbnail((1600, 1600))
+                    frame.convert("RGB").save(
+                        path.parent / f"view-{len(result)}.jpg", quality=88
+                    )
+                previews += 1
+                preview = True
+            ocr.process(page, allow_vision=False)
+            check(
+                page.metadata.get("ocr_processed"),
+                "Image recognition failed or timed out.",
+            )
+        if page.text.strip() or preview:
+            result.append(
+                dict(
+                    page_number=page.page_number,
+                    content_type=page.content_type,
+                    section_title=page.section_title,
+                    text=page.text.strip(),
+                    metadata={"ocr": visual, "preview": preview},
+                )
+            )
+    check(result, "No readable text. Try a clearer English scan or text document.")
+    check(
+        sum(len(p["text"]) + len(p["section_title"]) for p in result) <= MAX_CHARS,
+        "Document exceeds 60,000 extracted characters.",
+    )
+    return result
+
+
+def parse(name, mime, data, *, previews=False):
+    """Run native parsers and Tesseract out of process. Return bounded text and optional re-encoded image previews."""
+    ext = validate(name, mime, data)
+    with tempfile.TemporaryDirectory(prefix="docai-") as tmp:
+        path = Path(tmp) / ("input." + ext)
+        path.write_bytes(data)
+        env = dict(
+            MAKE_PREVIEWS="1" if previews else "0",
+            PATH=os.defpath + ":/usr/local/bin",
+            HOME=tmp,
+            TMPDIR=tmp,
+            STORE_DIR=tmp,
+            LANG="C.UTF-8",
+            PYTHON_DOTENV_DISABLED="1",
+            OPENBLAS_NUM_THREADS="1",
+            OMP_THREAD_LIMIT="1",
+            OMP_NUM_THREADS="1",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "src.ingestion.guarded", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            proc.wait(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise InvalidUpload(
+                "Processing timed out. Try a shorter document."
+            ) from None
+        finally:
+            if proc.poll() is None or proc.returncode != 0:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+        output = Path(tmp) / "result.json"
+        check(
+            proc.returncode == 0
+            and output.is_file()
+            and output.stat().st_size <= 2 * MB,
+            "Could not process this file within demo limits.",
+        )
+        result = json.loads(output.read_bytes())
+        check("error" not in result, result.get("error"))
+        for i, page in enumerate(result["pages"]):
+            if page["metadata"].pop("preview", False):
+                view = Path(tmp) / f"view-{i}.jpg"
+                check(
+                    previews
+                    and view.is_file()
+                    and not view.is_symlink()
+                    and view.stat().st_size <= 3 * MB,
+                    "Invalid visual preview.",
+                )
+                page["image_bytes"] = view.read_bytes()
+                page["image_format"] = "jpeg"
+        return result["pages"]
+
+
+def worker(path):
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (640 * MB, 640 * MB))
+    resource.setrlimit(resource.RLIMIT_CPU, (55, 60))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4 * MB, 4 * MB))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    try:
+        result = {"pages": read_pages(path, path.suffix[1:])}
+    except InvalidUpload as exc:
+        result = {"error": str(exc)}
+    except Exception:
+        result = {
+            "error": "Malformed or unsupported document. Check the format and try again."
+        }
+    (path.parent / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    worker(Path(sys.argv[1]))
