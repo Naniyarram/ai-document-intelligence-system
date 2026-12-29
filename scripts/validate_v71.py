@@ -16,22 +16,23 @@ REVISION = "a08a44278fd843714374c577252e385f618c9068"
 BASE = "https://api.groq.com/openai/v1"
 QA = ("Draft", "Verdict")
 SUMMARY = ("Draft", "SummaryReview")
+VISUAL_QA = ("Draft", "VisualReview")
 # The final upload batch processes both images before answering its four questions.
 UNSUPPORTED = (("unsupported", QA),)
 FINAL = (
     ("batch-scan", ("Visual",)),
     ("dashboard", ("Visual",)),
     ("markdown", QA),
-    ("scanned-total", QA),
-    ("dashboard-color", QA),
-    ("dashboard-table", QA),
+    ("scanned-total", VISUAL_QA),
+    ("dashboard-color", VISUAL_QA),
+    ("dashboard-table", VISUAL_QA),
 )
 PENDING = (("notes", QA), ("research", QA), *UNSUPPORTED, *FINAL)
 EXPERIENCE = (("work-experience", QA),)
 REMAINING = (("skills", QA), ("education", QA), *EXPERIENCE, *PENDING)
 REGRESSION = (
-    ("scan", ("Visual", *QA)),
-    ("chart", ("Visual", *QA)),
+    ("scan", ("Visual", *VISUAL_QA)),
+    ("chart", ("Visual", *VISUAL_QA)),
     ("structured-summary", SUMMARY),
     *REMAINING,
 )
@@ -230,6 +231,11 @@ def inside(mode):
                     evidence.VERDICT_FORMAT in body["messages"][0]["content"],
                     "Expected the single-document review. Retry or changed prompt blocked.",
                 )
+            elif stage == "VisualReview":
+                from src.verification.validator import VISUAL_REVIEW
+
+                require(body["messages"][0]["content"].startswith(VISUAL_REVIEW),
+                        "Expected the visual review. Retry or changed prompt blocked.")
             elif stage == "SummaryReview":
                 from src.verification.validator import SUMMARY_REVIEW
 

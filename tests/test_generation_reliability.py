@@ -162,10 +162,11 @@ def test_summary_review_error_is_terminal_and_private(exchange):
 
 
 @pytest.mark.parametrize("wrong", ["number", "value", "none"])
-def test_whole_summary_checks_each_reference_and_preserves_context(exchange, monkeypatch, wrong):
+@pytest.mark.parametrize("visual", [True, False])
+def test_claim_review_checks_each_reference_and_preserves_context(exchange, monkeypatch, wrong, visual):
     queue, requests, receipts, run = exchange
     rows = [dict(document="profile.pdf", document_id="session-id", page=i + 1, chunk_index=i,
-                 text=text, visual=False) for i, text in enumerate(["Budget 24", "Schedule 35", "Provisional only"])]
+                 text=text, visual=visual) for i, text in enumerate(["Budget 24", "Schedule 35", "Provisional only"])]
     monkeypatch.setattr(evidence, "passages", lambda *args: rows)
     draft = dict(DRAFT, answer="Budget 24\nSchedule 35", explanation="Both figures are provisional.",
                  values=["Schedule"], citations=[
@@ -181,15 +182,17 @@ def test_whole_summary_checks_each_reference_and_preserves_context(exchange, mon
         decisions[3]["evidence_ids"] = [2]
     rows.append(dict(rows[0], text="Subject to approval", page=4, chunk_index=3))
     queue.extend([(wire_draft(draft), "stop"), (json.dumps(dict(VERDICT, decisions=decisions)), "stop")])
+    question = "What figures are shown?" if visual else STRUCTURED_QUESTION
     if wrong != "none":
         with pytest.raises(model_pair.InferenceError, match="missing from its cited evidence"):
-            run()
+            run(question)
     else:
-        result = run()
+        result = run(question)
         assert [s.page for s in result.sources] == [2, 1, 3]
         assert [s.chunk_index for s in result.sources] == [1, 0, 2]
         assert receipts[-1]["decisions"] == {"supported": 4}
     payload = json.loads(requests[-1]["messages"][1]["content"])
+    assert requests[-1]["response_format"]["json_schema"]["name"] == ("VisualReview" if visual else "SummaryReview")
     assert len(payload["passages"]) == 4 and len(payload["evidence"]) == 3
     assert [r["text"] for r in payload["claims"]] == [
         "Budget 24", "Schedule 35", draft["explanation"], "Schedule"]
@@ -227,15 +230,17 @@ def test_malformed_response_never_becomes_abstention(raw):
 
 
 @pytest.mark.parametrize("reject", [None, "grounded", "addresses_question", "covers_documents"])
-def test_review_abstention_against_every_passage(exchange, monkeypatch, reject):
+@pytest.mark.parametrize("visual", [False, True])
+def test_review_abstention_against_every_passage(exchange, monkeypatch, reject, visual):
     queue, requests, receipts, run = exchange
     rows = [dict(document="profile.pdf", document_id="session-id", page=i + 1, chunk_index=i,
-                 text=text, visual=False) for i, text in enumerate(["Data engineer", "SQL and Python"])]
+                 text=text, visual=visual) for i, text in enumerate(["Data engineer", "SQL and Python"])]
     monkeypatch.setattr(evidence, "passages", lambda *args: rows)
     verdict = dict(grounded=True, addresses_question=True, covers_documents=True)
     if reject:
         verdict[reject] = False
-    queue.extend([('{"answers":[]}', "stop"), (json.dumps(verdict), "stop")])
+    response = dict(verdict, decisions=[]) if visual else verdict
+    queue.extend([('{"answers":[]}', "stop"), (json.dumps(response), "stop")])
     question = "Which languages does the applicant speak?"
     if reject:
         with pytest.raises(model_pair.InferenceError, match="review rejected"):
@@ -243,10 +248,41 @@ def test_review_abstention_against_every_passage(exchange, monkeypatch, reject):
     else:
         result = run(question)
         assert result.status == "insufficient" and not result.sources and not result.values
-    assert [r["schema"] for r in receipts] == ["Draft", "Verdict"]
+    assert [r["schema"] for r in receipts] == ["Draft", "VisualReview" if visual else "Verdict"]
     assert all(r["validated"] for r in receipts)
     assert receipts[-1]["proposal_status"] == "insufficient" and receipts[-1]["review"] == verdict
     original, review = [json.loads(r["messages"][1]["content"]) for r in requests]
     assert original["passages"] == review["passages"] and len(review["passages"]) == 2
     assert review["question"] == question and review["proposal"]["status"] == "insufficient"
-    assert review["proposal"]["citations"] == review["proposal"]["values"] == []
+    assert review["proposal"]["values"] == []
+    if visual:
+        assert review["claims"] == review["evidence"] == []
+    else:
+        assert review["proposal"]["citations"] == []
+
+
+@pytest.mark.parametrize("fault", ["empty", "legacy", "duplicate", "wrong_id", "contradicted", "extra"])
+def test_visual_answer_requires_complete_claim_review(exchange, monkeypatch, fault):
+    queue, requests, _, run = exchange
+    row = dict(document="profile.pdf", document_id="session-id", page=2, chunk_index=0,
+               text="Balance: 400", visual=True)
+    monkeypatch.setattr(evidence, "passages", lambda *args: [row])
+    draft = dict(answer="400", explanation="The balance is labelled.", values=["400"],
+                 citations=[dict(passage=1, quote="Balance: 400")])
+    decisions = [dict(claim_id=i, decision="supported", evidence_ids=[1]) for i in (1, 2, 3)]
+    review = dict(VERDICT, decisions=decisions)
+    if fault == "legacy":
+        del review["decisions"]
+    elif fault == "duplicate":
+        decisions[1]["claim_id"] = 1
+    elif fault == "wrong_id":
+        decisions[0]["evidence_ids"] = [2]
+    elif fault == "contradicted":
+        decisions[2]["decision"] = fault
+    elif fault == "extra":
+        review["extra"] = "PRIVATE"
+    queue.extend([(wire_draft(draft), "stop"), ("" if fault == "empty" else json.dumps(review), "stop")])
+    with pytest.raises(model_pair.InferenceError) as error:
+        run("What balance is shown?")
+    assert len(requests) == 2 and not queue and "PRIVATE" not in str(error.value)
+    assert requests[-1]["response_format"]["json_schema"]["name"] == "VisualReview"

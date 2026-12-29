@@ -74,6 +74,10 @@ class SummaryReview(Verdict):
     decisions: list[SummaryDecision]
 
 
+class VisualReview(SummaryReview):
+    """Visual answers require the same evidence links and global checks as summaries."""
+
+
 class DecisionItem(Schema):
     claim_id: int = Field(ge=1)
     decision: Decision

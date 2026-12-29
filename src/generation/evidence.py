@@ -570,7 +570,8 @@ excerpts covering each claim. Do not claim complete coverage if passages are par
 details in explanation. In values, copy only individual facts verbatim from citations[].quote.
 Keep names, roles, dates and amounts as separate strings. Never join them with new words or
 punctuation. Preserve case and spacing. Include a direct quote for each summarized claim."""
-    if len(names) == 1 and any(row["visual"] for row in rows):
+    visual = len(names) == 1 and any(row["visual"] for row in rows)
+    if visual:
         prompt += """
 Choose the supporting quote first. For a visual question include the object and its
 requested attribute in the quote. Copy each value from that quote exactly, including
@@ -591,10 +592,11 @@ Use separate lines starting with A: then B: and, if selected, C: . On the next l
 write the comparison in words using the letters and no digits. Do not use Markdown.
 Give the supporting rationale in explanation. If evidence is missing return an empty answers array."""
     draft, result = checked_draft(prompt, context, rows, names, receipts)
-    if len(names) == 1 and whole_document(question):
-        from src.verification.validator import review_summary
+    summary = len(names) == 1 and whole_document(question)
+    if summary or visual:
+        from src.verification.validator import review_answer_claims
 
-        payload, checks = review_summary(context, draft, result, receipts)
+        payload, checks = review_answer_claims(context, draft, result, receipts, visual=visual and not summary)
     else:
         verify, payload = review_request(context, draft, result)
         verdict = ask_model(GROQ, verify, payload, Verdict, receipts)

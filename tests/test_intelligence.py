@@ -16,6 +16,7 @@ from src.generation.model_pair import (
     ask_model,
 )
 from src.ingestion.guarded import parse
+from src.verification.claims import VisualReview
 
 rows = [
     dict(text="Total: 400.50", document="A.pdf", page=2, visual=True),
@@ -309,6 +310,12 @@ def chart_fixture(value):
     return draft, documents
 
 
+def visual_decision(grounded):
+    return VisualReview(grounded=grounded, covers_documents=True, addresses_question=True,
+                        decisions=[dict(claim_id=i, decision="supported", evidence_ids=[1])
+                                   for i in (1, 2, 3)])
+
+
 def test_chart_regeneration_uses_original_context_and_requires_verdict(monkeypatch):
     from src.generation import evidence as module
 
@@ -323,8 +330,10 @@ def test_chart_regeneration_uses_original_context_and_requires_verdict(monkeypat
         history.append({"schema": schema.__name__})
         if schema == Draft:
             return next(drafts)
-        assert schema == module.Verdict and context["proposal"] == good.model_dump()
-        return module.Verdict(grounded=True, covers_documents=True, addresses_question=True)
+        assert schema == VisualReview
+        assert context["proposal"] == good.model_dump(exclude={"citations"})
+        assert context["evidence"] == [dict(evidence_id=1, **good.citations[0].model_dump())]
+        return visual_decision(True)
 
     class Session:
         def touch(self):
@@ -332,8 +341,9 @@ def test_chart_regeneration_uses_original_context_and_requires_verdict(monkeypat
 
     monkeypatch.setattr(module, "passages", lambda *args: docs)
     monkeypatch.setattr(module, "ask_model", respond)
+    monkeypatch.setattr("src.verification.validator.ask_model", respond)
     result = module.answer(Session(), ["chart.png"], "What color is the tallest bar?", receipts)
-    assert [call[0] for call in calls] == [Draft, Draft, module.Verdict]
+    assert [call[0] for call in calls] == [Draft, Draft, VisualReview]
     assert calls[0][2] == calls[1][2] and calls[0][1] != calls[1][1]
     assert receipts[0]["grounded"] is False and receipts[0]["field"] == "values"
     assert "PRIVATE_UNCITED_VALUE" not in repr((calls, receipts))
@@ -367,9 +377,8 @@ def test_chart_correction_cannot_skip_negative_verdict(monkeypatch):
 
     first, docs = chart_fixture("blue")
     good, _ = chart_fixture("Blue")
-    replies = iter([first, good, module.Verdict(
-        grounded=False, covers_documents=True, addresses_question=True
-    )])
+    replies = iter([first, good, visual_decision(False)])
+
 
     def respond(model, prompt, context, schema, history):
         history.append({"schema": schema.__name__})
@@ -377,6 +386,7 @@ def test_chart_correction_cannot_skip_negative_verdict(monkeypatch):
 
     monkeypatch.setattr(module, "passages", lambda *args: docs)
     monkeypatch.setattr(module, "ask_model", respond)
+    monkeypatch.setattr("src.verification.validator.ask_model", respond)
     history = []
     with pytest.raises(InferenceError, match="evidence review rejected"):
         module.answer(None, ["chart.png"], "What color?", history)
@@ -428,10 +438,12 @@ def test_visual_receipts_require_verdict_and_at_most_one_correction():
     visual = item("Visual")
     rejected = item("Draft", grounded=False, field="values")
     draft = item("Draft", numeric_check="passed")
-    review = item("Verdict")
+    review = item("VisualReview", review=visual_decision(True).model_dump(exclude={"decisions"}),
+                  decisions={"supported": 3}, proposal_status="supported")
     verify_calls([visual, draft, review], visual=True)
     verify_calls([visual, rejected, draft, review], visual=True)
-    verify_calls([rejected, draft, review], visual=False)
+    verify_calls([rejected, draft, item("Verdict")], visual=False)
+    verify_calls([draft, review], visual=False, indexed_visual=True)
     for invalid in ([visual, rejected, draft], [visual, draft, draft, review],
                     [visual, rejected, rejected, draft, review]):
         with pytest.raises(AssertionError):

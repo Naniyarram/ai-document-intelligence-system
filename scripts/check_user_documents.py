@@ -211,7 +211,7 @@ def journey(pool, live=False, *, summary_only=False, unsupported_only=False, das
                     allow_calls(3)
                     start = len(receipts)
                     result = answer(active, [name], question, receipts)
-                    verify_calls(receipts[start:], visual=False)
+                    verify_calls(receipts[start:], visual=False, indexed_visual=name in visual)
                     if result.status != "supported":
                         raise InferenceError(f"{name} returned insufficient evidence.")
                     if not contains(result.answer):

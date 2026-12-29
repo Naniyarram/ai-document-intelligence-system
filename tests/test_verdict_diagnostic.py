@@ -13,6 +13,7 @@ from scripts.check_intelligence import verify_calls
 from scripts.validate_v7_live import error_details
 from src.generation import evidence
 from src.generation.evidence import Draft, Verdict
+from src.verification.claims import VisualReview
 from src.generation.model_pair import GROQ, GROQ_VISION, InferenceError, structured_output
 
 
@@ -131,7 +132,7 @@ def test_review_prompt_requires_one_named_object(insufficient):
 
 
 @pytest.mark.parametrize("status", [200, 400])
-def test_visual_draft_verdict_sequence(wire, monkeypatch, status):
+def test_visual_draft_claim_review_sequence(wire, monkeypatch, status):
     requests, replies = wire
     _, payload = diagnostic.review_fixture()
     passage = payload["passages"][0]
@@ -145,11 +146,13 @@ def test_visual_draft_verdict_sequence(wire, monkeypatch, status):
     if status == 400:
         rejection = httpx.Response(400, json={"error": {
             "code": "json_validate_failed", "failed_generation": "true, false, true"}})
-        details = error_details(rejection, Verdict)
+        details = error_details(rejection, VisualReview)
         assert (details["local_error"], details["field"]) == ("malformed JSON", "object")
         replies.append(rejection)
     else:
-        replies.append(completion(GROQ, dict.fromkeys(diagnostic.FIELDS, True)))
+        review = dict.fromkeys(diagnostic.FIELDS, True)
+        review["decisions"] = [dict(claim_id=i, decision="supported", evidence_ids=[1]) for i in (1, 2, 3)]
+        replies.append(completion(GROQ, review))
 
     receipts = []
     with pymupdf.open() as invoice:
@@ -172,7 +175,11 @@ def test_visual_draft_verdict_sequence(wire, monkeypatch, status):
         verify_calls(receipts, visual=True)
         assert result.sources[0].visual and result.sources[0].page == 2
     assert len(requests) == 3
-    assert requests[-1]["response_format"]["json_schema"] == structured_output(Verdict)
+    assert requests[-1]["response_format"] == dict(type="json_schema", json_schema=structured_output(VisualReview))
+    review_input = json.loads(requests[-1]["messages"][1]["content"])
+    assert [c["field"] for c in review_input["claims"]] == ["answer", "explanation", "value"]
+    assert review_input["evidence"] == [dict(evidence_id=1, passage=1, quote="Total: 84200.00")]
+    assert "scan.pdf" not in str(requests[-1])
 
 
 @pytest.mark.parametrize("raw,state", [

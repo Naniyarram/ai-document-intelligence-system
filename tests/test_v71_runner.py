@@ -9,7 +9,7 @@ import pytest
 from scripts import check_v71, package_v71, validate_v71 as runner
 from src.generation.model_pair import GROQ, structured_output
 from src.verification import claims
-from src.verification.validator import SUMMARY_REVIEW
+from src.verification.validator import SUMMARY_REVIEW, VISUAL_REVIEW
 
 
 def test_offline_package_is_complete_and_detects_modified_files(tmp_path, monkeypatch):
@@ -106,8 +106,8 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
 
     def contract(mode):
         assert mode == "regression"
-        expected = ["Visual", "Draft", "Verdict"] * 2 + ["Draft", "SummaryReview"] + ["Draft", "Verdict"] * 6
-        expected += ["Visual"] * 2 + ["Draft", "Verdict"] * 4
+        expected = ["Visual", "Draft", "VisualReview"] * 2 + ["Draft", "SummaryReview"] + ["Draft", "Verdict"] * 6
+        expected += ["Visual"] * 2 + ["Draft", "Verdict"] + ["Draft", "VisualReview"] * 3
         assert tuple(expected) == runner.PLANS[mode]
         if stop == "repeat":
             expected[2] = "Draft"
@@ -119,11 +119,12 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
                     model = GROQ if stop == "wrong_model" else GROQ_VISION
                 else:
                     fmt = {"type": "json_schema", "json_schema": structured_output(getattr(
-                        claims if stage == "SummaryReview" else evidence, stage))}
+                        claims if stage in ("SummaryReview", "VisualReview") else evidence, stage))}
                     model = GROQ
                 client.post(runner.BASE + "/chat/completions", json={
                     "model": model, "response_format": fmt,
-                    "messages": [{"content": {"Verdict": evidence.VERDICT_FORMAT, "SummaryReview": SUMMARY_REVIEW}.get(stage, "test")}],
+                    "messages": [{"content": {"Verdict": evidence.VERDICT_FORMAT, "SummaryReview": SUMMARY_REVIEW,
+                                                "VisualReview": VISUAL_REVIEW}.get(stage, "test")}],
                 })
                 if stop == "incomplete":
                     return
@@ -187,7 +188,7 @@ def test_experience_and_pending_preserve_order_and_quota(monkeypatch, mode, flag
     assert seen == ["catalog", (True, flags)]
     assert runner.PLANS["experience"] == ("Draft", "Verdict")
     assert runner.PLANS["unsupported"] == ("Draft", "Verdict")
-    assert runner.PLANS["final"] == ("Visual", "Visual") + ("Draft", "Verdict") * 4
+    assert runner.PLANS["final"] == ("Visual", "Visual", "Draft", "Verdict") + ("Draft", "VisualReview") * 3
     assert runner.UNSUPPORTED + runner.FINAL == runner.PENDING[2:]
     assert len(runner.PLANS["pending"]) == 16
     assert runner.PLANS["experience"] + runner.PLANS["pending"] == runner.PLANS["remaining"][4:]
