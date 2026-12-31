@@ -1,5 +1,6 @@
 """Exercise the session boundary. No user files or network requests."""
 from io import BytesIO
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,7 +14,17 @@ from src.extraction.structured import extract
 from src.generation.model_pair import InferenceError
 from src.ingestion.document_loader import DocumentPage
 from src.ingestion.guarded import InvalidUpload, parse
-from src.session_documents import MemoryEmbedder, Resources, Workspace, chunk_inputs
+from src.session_documents import MemoryEmbedder, Resources, Workspace, chunk_inputs, upload_stage
+
+
+def test_local_upload_stages_do_not_import_inference(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "src.generation.model_pair", None)
+    with upload_stage("document extraction"):
+        assert parse("notice.txt", "text/plain", b"Invoice total: 42.00")
+    with pytest.raises(InvalidUpload, match="passage splitting"):
+        with upload_stage("passage splitting"):
+            raise RuntimeError("private input")
+    assert "private input" not in caplog.text
 
 
 def mixed_invoice():

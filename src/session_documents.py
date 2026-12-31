@@ -50,12 +50,10 @@ class MemoryEmbedder(Embedder):
 
 
 @contextmanager
-def upload_stage(stage):
-    from src.generation.model_pair import InferenceError
-
+def upload_stage(stage, *, preserve=()):
     try:
         yield
-    except (InvalidUpload, InferenceError):
+    except (InvalidUpload, *preserve):
         raise
     except Exception as exc:
         logging.getLogger(__name__).error("Upload stopped stage=%s error=%s", stage, type(exc).__name__)
@@ -276,7 +274,10 @@ class Workspace(DocumentPipeline):
                     check(vision is not None, "Visual analysis is required for this file.")
                     check("image_bytes" in page, "Missing visual preview.")
                     progress("Verifying visual evidence.")
-                    with upload_stage("visual analysis"):
+                    # The offline upload image has no Groq provider.
+                    from src.generation.model_pair import InferenceError
+
+                    with upload_stage("visual analysis", preserve=(InferenceError,)):
                         vision(page)
                     check(page["metadata"].get("vision"), "Missing visual analysis.")
             check(
