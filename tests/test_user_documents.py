@@ -121,11 +121,15 @@ def test_resume_redraft_is_bounded_and_reviewed(monkeypatch, bad, reason):
     def respond(model, prompt, context, schema, history):
         seen.append((prompt, context))
         history.append({"schema": schema.__name__})
-        if schema is rag.Verdict:
-            assert context["passages"] == [dict(document="A", passage=1, text=rows[0]["text"], cited_excerpts=["Tools: SQL and Python"])]
-            return schema(grounded=True, covers_documents=True, addresses_question=True)
+        if schema.__name__ == "AnswerReview":
+            assert context["passages"][0] == dict(document="A", passage=1, text=rows[0]["text"])
+            assert context["evidence"] == [dict(evidence_id=1, passage=1, quote="Tools: SQL and Python")]
+            return schema(grounded=True, covers_documents=True, addresses_question=True, decisions=[
+                dict(claim_id=c["claim_id"], decision="supported", evidence_ids=[1])
+                for c in context["claims"]])
         return bad if len(seen) == 1 else draft()
     monkeypatch.setattr(rag, "ask_model", respond)
+    monkeypatch.setattr("src.verification.validator.ask_model", respond)
     history = []
     result = rag.answer(workspace(), ["resume.pdf"], "Tools?", history)
     assert history[0]["reason"] == reason and history[0]["grounded"] is False

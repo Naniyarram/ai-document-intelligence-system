@@ -56,16 +56,16 @@ def chart():
         return page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png"), right
 
 
-def verify_calls(receipts, *, visual, summary=False, indexed_visual=False):
+def verify_calls(receipts, *, visual, summary=False, indexed_visual=False, focused=False):
     """Only an explicitly rejected first draft can precede a fresh draft."""
     offset = int(visual)
     expected = ["Visual"] if visual else []
     rejected = [i for i, r in enumerate(receipts) if r.get("grounded") is False]
     if rejected:
-        assert rejected == [offset]
+        assert not summary and rejected == [offset]
         expected.append("Draft")
-    review = "VisualReview" if visual or indexed_visual else "Verdict"
-    expected.extend(["Draft", "SummaryReview" if summary else review])
+    review = "VisualReview" if visual or indexed_visual else "AnswerReview" if focused else "Verdict"
+    expected.extend(["OverviewDraft", "SummaryReview"] if summary else ["Draft", review])
     assert [r["schema"] for r in receipts] == expected
     assert receipts[-2].get("numeric_check") == "passed"
     for r in receipts:
@@ -75,7 +75,7 @@ def verify_calls(receipts, *, visual, summary=False, indexed_visual=False):
         if not r["validated"]:
             assert r["schema"] == "Draft" and r.get("grounded") is False and r.get("reason")
     assert receipts[-2]["validated"] and receipts[-1]["validated"]
-    if summary or visual or indexed_visual:
+    if summary or visual or indexed_visual or focused:
         assert receipts[-1]["review"] == dict(grounded=True, addresses_question=True, covers_documents=True)
         assert receipts[-1]["proposal_status"] == "supported"
         assert set(receipts[-1]["decisions"]) == {"supported"}

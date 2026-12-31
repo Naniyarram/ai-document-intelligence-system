@@ -70,6 +70,20 @@ def decode_output(raw, schema):
         field = location[0] if location else None
         if wire is not schema and len(location) >= 3 and isinstance(location[1], int):
             field = location[2] if location[2] in schema.model_fields else "object"
+        elif wire is schema:
+            # Resolve only declared field names, never a model-supplied key.
+            node = structured_output(schema)["schema"]
+            path = []
+            for key in location:
+                if isinstance(key, int):
+                    node = node.get("items", {})
+                elif key in node.get("properties", {}):
+                    path.append(key)
+                    node = node["properties"][key]
+                else:
+                    path = []
+                    break
+            field = ".".join(path) or "object"
         elif field not in wire.model_fields:
             field = "object"
         raise OutputError(issue["type"], field) from None

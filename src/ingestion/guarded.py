@@ -218,7 +218,7 @@ def needs_preview(page, text, drawings):
     # Short text over a raster can be a scanned page with a digital header.
     if images and len(text) < 40:
         return True
-    if os.getenv("MAKE_PREVIEWS") != "1":
+    if os.getenv("MAKE_PREVIEWS") != "1" and os.getenv("PDF_NATIVE_ONLY") != "1":
         return False
     for drawing in drawings:
         rect = drawing["rect"]
@@ -305,17 +305,25 @@ def read_pages(path, ext):
                 drawings = page.get_drawings()
                 text = pdf_text(page, drawings)
                 visual = needs_preview(page, text, drawings)
-                grids = []
+                skipped = visual and os.getenv("PDF_NATIVE_ONLY") == "1"
+                if skipped:
+                    check(len(text.split()) >= 8,
+                          f"Page {i + 1} has too little embedded text. Enable visual analysis or upload a text PDF.")
+                    visual = False
+                # Keep each physical table separate from native text, OCR and visual notes.
+                spans = []
                 if text and len(drawings) >= 3:
                     for table in pdf_tables(page):
-                        if grids:
-                            grids.append("")
-                        grids.extend(
-                            " | ".join(str(v or "") for v in row)
+                        rows = [
+                            " | ".join(" ".join(str(cell or "").split()) for cell in row)
                             for row in table.extract()
-                        )
-                if grids:
-                    text += "\n\n" + "\n".join(grids)
+                        ]
+                        grid = "\n".join(rows).rstrip()
+                        if grid:
+                            start = len(text) + 2
+                            text += "\n\n" + grid
+                            spans.append((start, len(text)))
+                            check(len(text) <= MAX_CHARS, "Document exceeds 60,000 extracted characters.")
                 if visual and os.getenv("MAKE_PREVIEWS") == "1":
                     check(sum(bool(p.image_bytes) for p in pages) < 3,
                           "Split the document into files with at most three visual pages.")
@@ -325,8 +333,9 @@ def read_pages(path, ext):
                         i,
                         text=text,
                         content_type="table"
-                        if grids or loader._looks_like_table(text)
+                        if spans or loader._looks_like_table(text)
                         else "text",
+                        metadata={"table_spans": spans, "visual_skipped": skipped},
                         image_bytes=loader._pdf_page_to_image(page) if visual else None,
                     )
                 )
@@ -376,6 +385,7 @@ def read_pages(path, ext):
     result = []
     previews = 0
     for page in pages:
+        native = page.text.strip()
         preview = False
         visual = bool(page.image_bytes)
         if visual:
@@ -395,6 +405,9 @@ def read_pages(path, ext):
                 page.metadata.get("ocr_processed"),
                 "Image recognition failed or timed out.",
             )
+        if visual and not page.text.strip() and not preview:
+            raise InvalidUpload(f"No readable text on visual page {page.page_number + 1}. "
+                                "Use a clearer scan or enable visual analysis.")
         if page.text.strip() or preview:
             result.append(
                 dict(
@@ -402,7 +415,12 @@ def read_pages(path, ext):
                     content_type=page.content_type,
                     section_title=page.section_title,
                     text=page.text.strip(),
-                    metadata={"ocr": visual, "preview": preview},
+                    metadata={"ocr": visual, "preview": preview,
+                              **({"layer": "ocr"} if visual and not native else {}),
+                              **({"visual_skipped": True} if page.metadata.get("visual_skipped") else {}),
+                              **({"native_end": len(native)} if visual and native else {}),
+                              **({"table_spans": page.metadata["table_spans"]}
+                                 if page.metadata.get("table_spans") else {})},
                 )
             )
     check(result, "No readable text. Try a clearer English scan or text document.")
@@ -413,13 +431,15 @@ def read_pages(path, ext):
     return result
 
 
-def parse(name, mime, data, *, previews=False):
+def parse(name, mime, data, *, previews=False, native_only=False):
     """Run native parsers and Tesseract out of process. Return bounded text and optional re-encoded image previews."""
     ext = validate(name, mime, data)
+    check(not native_only or (ext == "pdf" and not previews), "Text-only mode requires a PDF.")
     with tempfile.TemporaryDirectory(prefix="docai-") as tmp:
         path = Path(tmp) / ("input." + ext)
         path.write_bytes(data)
         env = dict(
+            PDF_NATIVE_ONLY="1" if native_only else "0",
             MAKE_PREVIEWS="1" if previews else "0",
             PATH=os.defpath + ":/usr/local/bin",
             HOME=tmp,
@@ -454,6 +474,7 @@ def parse(name, mime, data, *, previews=False):
                     pass
                 proc.wait()
         output = Path(tmp) / "result.json"
+        check(proc.returncode >= 0, "The document reader stopped before extraction completed.")
         check(
             proc.returncode == 0
             and output.is_file()

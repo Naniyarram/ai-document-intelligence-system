@@ -18,6 +18,7 @@ FILES = (
     "src/generation/evidence.py",
     "src/generation/model_pair.py",
     "src/ingestion/guarded.py",
+    "src/extraction/structured.py",
     "src/providers.py",
     "src/retrieval/hybrid_retriever.py",
     "src/session_documents.py",

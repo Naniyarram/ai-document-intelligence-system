@@ -1,5 +1,6 @@
 """One in-memory Chroma client per replica. Only the session object holds document handles."""
 
+import logging
 import os
 import time
 import unicodedata
@@ -28,6 +29,37 @@ class MemoryEmbedder(Embedder):
         from chromadb.config import Settings
 
         return chromadb.EphemeralClient(settings=Settings(anonymized_telemetry=False))
+
+    def index(self, chunks, collection_name):
+        # Session IDs are fresh UUIDs. Publish only after an exact read-back.
+        super().index(chunks, collection_name)
+        collection = self.chroma_client.get_collection(collection_name, embedding_function=None)
+        stored = collection.get(include=["documents", "metadatas"])
+        expected = {f"{collection_name}_chunk_{i}": chunk for i, chunk in enumerate(chunks)}
+        for key, text, meta in zip(stored["ids"], stored["documents"], stored["metadatas"], strict=True):
+            chunk = expected.pop(key, None)
+            check(chunk is not None and text == chunk.text and meta == chunk.to_metadata_dict(),
+                  "Stored passage or source information did not match. Document withheld.")
+        check(not expected, "Some passages were missing from the index. Document withheld.")
+        return len(chunks)
+
+    def dense_search(self, query, collection_name, top_k=None):
+        hits = super().dense_search(query, collection_name, top_k)
+        check(hits, "The document index is unavailable. No answer released.")
+        return hits
+
+
+@contextmanager
+def upload_stage(stage):
+    from src.generation.model_pair import InferenceError
+
+    try:
+        yield
+    except (InvalidUpload, InferenceError):
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).error("Upload stopped stage=%s error=%s", stage, type(exc).__name__)
+        raise InvalidUpload(f"Processing stopped during {stage}. Document was not added.") from None
 
 
 @contextmanager
@@ -115,6 +147,42 @@ def start_sweeper():
 def chunk_inputs(pages, limit=1000):
     """Keep delimited rows with their heading without joining unrelated tables."""
     for page in pages:
+        # Keep independent extraction layers out of each other's citations.
+        native_end = page.metadata.get("native_end")
+        vision_start = page.metadata.get("vision_start")
+        if native_end is not None or vision_start is not None:
+            meta = page.metadata.copy()
+            meta.pop("native_end", None)
+            meta.pop("vision_start", None)
+            if native_end:
+                original = dict(meta, layer="native", ocr=False, vision=False)
+                yield from chunk_inputs([replace(page, text=page.text[:native_end], metadata=original)], limit)
+            meta.pop("table_spans", None)
+            ocr = page.text[native_end or 0:vision_start].strip()
+            if ocr:
+                yield replace(page, text=ocr, content_type="text", metadata=dict(meta, layer="ocr", vision=False))
+            if vision_start is not None:
+                yield replace(page, text=page.text[vision_start:].strip(), content_type="text",
+                              metadata=dict(meta, layer="vision", ocr=False))
+            continue
+        spans = page.metadata.get("table_spans")
+        if spans:
+            metadata = page.metadata.copy()
+            del metadata["table_spans"]
+            page = replace(page, metadata=metadata)
+            cursor = 0
+            for start, end in spans:
+                check(cursor <= start < end <= len(page.text), "Invalid table location.")
+                narrative = page.text[cursor:start].strip()
+                if narrative:
+                    yield replace(page, text=narrative, content_type="text")
+                grid = replace(page, text=page.text[start:end], content_type="table",
+                               metadata=dict(metadata, layer="table"))
+                yield from chunk_inputs([grid], limit)
+                cursor = end
+            if page.text[cursor:].strip():
+                yield replace(page, text=page.text[cursor:].strip(), content_type="text")
+            continue
         if len(page.text) <= limit or page.content_type not in ("table", "spreadsheet_row"):
             yield page
             continue
@@ -185,17 +253,21 @@ class Workspace(DocumentPipeline):
         used = sum(len(w.collection_ids) for w in self.pool.sessions.values())
         check(used + len(self.pool.pending) < MAX_COLLECTIONS, "The demo is busy. Try again later.")
 
-    def upload(self, name, mime, data, progress=lambda message: None, *, vision=None):
+    def upload(self, name, mime, data, progress=lambda message: None, *, vision=None, native_only=False):
         with exclusive():
             self.pool.sweep()
             self.check_slot(name)
         # The parser is isolated. Don't block other sessions during OCR or a provider call.
-        use_vision = vision is not None or os.getenv("SESSION_AI") == "1"
+        use_vision = not native_only and (vision is not None or os.getenv("SESSION_AI") == "1")
         progress("Checking file and reading document pages.")
         # Bound native parser memory separately from model inference.
         check(parser_lock.acquire(timeout=4), "Another upload is processing. Please retry shortly.")
         try:
-            prepared = parse(name, mime, data, previews=use_vision)
+            with upload_stage("document extraction"):
+                if native_only:
+                    prepared = parse(name, mime, data, native_only=True)
+                else:
+                    prepared = parse(name, mime, data, previews=use_vision)
         finally:
             parser_lock.release()
         if use_vision:
@@ -203,7 +275,9 @@ class Workspace(DocumentPipeline):
                 if page["metadata"].get("ocr") or "image_bytes" in page:
                     check(vision is not None, "Visual analysis is required for this file.")
                     check("image_bytes" in page, "Missing visual preview.")
-                    vision(page)
+                    progress("Verifying visual evidence.")
+                    with upload_stage("visual analysis"):
+                        vision(page)
                     check(page["metadata"].get("vision"), "Missing visual analysis.")
             check(
                 sum(len(p["text"]) for p in prepared) <= 60000, "Too much visual text."
@@ -215,13 +289,20 @@ class Workspace(DocumentPipeline):
             uid = uuid4().hex
             pages = [DocumentPage(uid, **p) for p in prepared]
             progress("Splitting the document into searchable passages.")
-            chunks = self.chunker.chunk(list(chunk_inputs(pages)))
+            with upload_stage("passage splitting"):
+                chunks = self.chunker.chunk(list(chunk_inputs(pages)))
+                check({c.page_number for c in chunks} == {p.page_number for p in pages},
+                      "A source page was lost during passage splitting. Document withheld.")
+                check(all(c.source_file == uid and c.chunk_index == i and c.text.strip()
+                          for i, c in enumerate(chunks)), "Invalid passage identity. Document withheld.")
             check(0 < len(chunks) <= 128, "Use a shorter document with readable text.")
             progress("Generating embeddings and indexing the passages.")
-            self._embedder = self.pool.models()
+            with upload_stage("local model initialization"):
+                self._embedder = self.pool.models()
             try:
-                indexed = self.embedder.index(chunks, uid)
-                check(indexed == len(chunks), "Indexing did not finish. Try again.")
+                with upload_stage("embedding and index verification"):
+                    indexed = self.embedder.index(chunks, uid)
+                    check(indexed == len(chunks), "Indexing did not finish. Document withheld.")
             except BaseException:
                 self.pool.discard(uid)
                 raise
@@ -232,6 +313,7 @@ class Workspace(DocumentPipeline):
                 "pages": len(pages),
                 "chunks": indexed,
                 "ocr": sum(p.metadata.get("ocr", False) for p in pages),
+                "visual_skipped": any(p.metadata.get("visual_skipped") for p in pages),
                 "visuals": sum(bool(p.metadata.get("vision")) for p in pages),
                 "tables": sum(
                     p.content_type in ("table", "spreadsheet_row")

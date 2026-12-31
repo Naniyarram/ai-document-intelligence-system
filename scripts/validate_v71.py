@@ -14,11 +14,11 @@ import warnings
 IMAGE = "sha256:82359937186287fec40980155a5d53d77bbde1cee6433b613fd96da758b99e1c"
 REVISION = "a08a44278fd843714374c577252e385f618c9068"
 BASE = "https://api.groq.com/openai/v1"
-QA = ("Draft", "Verdict")
-SUMMARY = ("Draft", "SummaryReview")
+QA = ("Draft", "AnswerReview")
+SUMMARY = ("OverviewDraft", "SummaryReview")
 VISUAL_QA = ("Draft", "VisualReview")
 # The final upload batch processes both images before answering its four questions.
-UNSUPPORTED = (("unsupported", QA),)
+UNSUPPORTED = (("unsupported", ("Draft", "Verdict")),)
 FINAL = (
     ("batch-scan", ("Visual",)),
     ("dashboard", ("Visual",)),
@@ -223,7 +223,13 @@ def inside(mode):
                 expected = {"type": "json_object"}
                 model = GROQ_VISION
             else:
-                schema = getattr(evidence if stage in QA else claims, stage)
+                if stage == "SummaryReview":
+                    items = json.loads(body["messages"][-1]["content"])["claims"]
+                    require(len(items) <= 25 and all(row["claim_id"] == f"claim_{i}"
+                            for i, row in enumerate(items, 1)), "Unexpected summary claim keys.")
+                    schema = claims.summary_review_schema(items)
+                else:
+                    schema = getattr(evidence if stage in ("Draft", "Verdict", "OverviewDraft") else claims, stage)
                 expected = {"type": "json_schema", "json_schema": structured_output(schema)}
                 model = GROQ
             if stage == "Verdict":
@@ -231,6 +237,11 @@ def inside(mode):
                     evidence.VERDICT_FORMAT in body["messages"][0]["content"],
                     "Expected the single-document review. Retry or changed prompt blocked.",
                 )
+            elif stage == "AnswerReview":
+                from src.verification.validator import ANSWER_REVIEW
+
+                require(body["messages"][0]["content"].startswith(ANSWER_REVIEW),
+                        "Expected the focused answer review. Retry or changed prompt blocked.")
             elif stage == "VisualReview":
                 from src.verification.validator import VISUAL_REVIEW
 

@@ -14,10 +14,17 @@ from src.generation import evidence, model_pair
 DRAFT = dict(answer="Employer: Beacon Systems\nRole: Engineer",
              explanation="The profile identifies the employer and role.",
              values=["Beacon Systems"], citations=[dict(passage=1, quote="Beacon Systems Engineer")])
+OVERVIEW = dict(sections=[dict(line=line, excerpt_ids=[1]) for line in DRAFT["answer"].splitlines()],
+                explanation=DRAFT["explanation"], values=DRAFT["values"])
 VERDICT = dict(
     grounded=True, covers_documents=True, addresses_question=True,
     decisions=[dict(claim_id=i, decision="supported", evidence_ids=[1]) for i in (4, 3, 2, 1)],
 )
+
+
+SUMMARY = dict(VERDICT, release_scope="full", decisions={
+    f"claim_{i}": dict(decision="supported", evidence_ids=dict(ref_1=1)) for i in (4, 3, 2, 1)
+})
 
 
 def wire_draft(content):
@@ -48,7 +55,8 @@ def exchange(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "unit-test")
     monkeypatch.setattr(evidence, "passages", lambda *a: [row])
 
-    def run(question=STRUCTURED_QUESTION):
+    def run(question=STRUCTURED_QUESTION, *, visual=False):
+        row["visual"] = visual
         return evidence.answer(pipe, ["profile.pdf"], question, receipts)
 
     return responses, requests, receipts, run
@@ -62,11 +70,11 @@ def exchange(monkeypatch):
     (wire_draft(dict(DRAFT, PRIVATE="unknown")), "extra_forbidden", "object"),
     (wire_draft(dict(DRAFT, citations=[dict(passage="1", quote="Engineer")])), "int_type", "citations"),
 ])
-def test_summary_schema_error_has_one_clean_redraft(exchange, raw, reason, field):
+def test_focused_schema_error_has_one_clean_redraft(exchange, raw, reason, field):
     responses, requests, receipts, run = exchange
     responses.extend([(raw, "stop"), (wire_draft(DRAFT), "stop"), (json.dumps(VERDICT), "stop")])
-    result = run()
-    verify_calls(receipts, visual=False, summary=True)
+    result = run("Which employer and role are shown?", visual=True)
+    verify_calls(receipts, visual=False, indexed_visual=True)
     assert receipts[0]["validated"] is False
     assert (receipts[0]["reason"], receipts[0]["field"]) == (reason, field)
     assert receipts[0]["finish"] == "stop" and receipts[0]["completion_tokens"] == 123
@@ -74,7 +82,7 @@ def test_summary_schema_error_has_one_clean_redraft(exchange, raw, reason, field
     assert "profile.pdf" not in repr(requests)
     assert result.sources[0].page == 1 and result.sources[0].chunk_index == 0
     assert requests[0]["messages"][1] == requests[1]["messages"][1]
-    for body, schema in zip(requests, ("Draft", "Draft", "SummaryReview"), strict=True):
+    for body, schema in zip(requests, ("Draft", "Draft", "VisualReview"), strict=True):
         fmt = body["response_format"]
         assert fmt["type"] == "json_schema"
         config = fmt["json_schema"]
@@ -97,9 +105,9 @@ def test_summary_schema_error_has_one_clean_redraft(exchange, raw, reason, field
 
 @pytest.mark.parametrize("responses,reason", [
     ([('{"answer":', "length")], "token_limit"),
-    ([('{"answer":', "stop")] * 2, "malformed JSON"),
-    ([(wire_draft(DRAFT), "stop"), (json.dumps(dict(VERDICT, grounded=False)), "stop")], "review rejected"),
-    ([(wire_draft(DRAFT), "stop"), ('{"grounded":true}', "stop")], "missing"),
+    ([('{"answer":', "stop")], "malformed JSON"),
+    ([(wire_draft(OVERVIEW), "stop"), (json.dumps(dict(SUMMARY, grounded=False)), "stop")], "review rejected"),
+    ([(wire_draft(OVERVIEW), "stop"), ('{"grounded":true}', "stop")], "missing"),
 ])
 def test_incomplete_unverified_or_rejected_answers_never_released(exchange, responses, reason):
     queue, requests, _, run = exchange
@@ -127,23 +135,28 @@ def test_normalized_values_must_still_match_the_exact_citation():
 ])
 def test_summary_cannot_pass_on_incomplete_or_negative_review(exchange, fault):
     queue, requests, _, run = exchange
-    review = json.loads(json.dumps(VERDICT))
+    review = json.loads(json.dumps(SUMMARY))
     rows = review["decisions"]
     if fault == "missing":
-        rows.pop()
+        rows.pop("claim_4")
     elif fault == "duplicate":
-        rows.append(rows[0])
+        rows["claim_5"] = rows["claim_4"]
     elif fault == "unknown":
-        rows[0]["claim_id"] = 5
+        rows["claim_5"] = rows.pop("claim_4")
     elif fault in ("empty_ids", "bad_id", "duplicate_ids"):
-        rows[0]["evidence_ids"] = {"empty_ids": [], "bad_id": [2], "duplicate_ids": [1, 1]}[fault]
+        rows["claim_4"]["evidence_ids"] = {
+            "empty_ids": dict(ref_1=0), "bad_id": dict(ref_1=2), "duplicate_ids": dict(ref_1=1, ref_2=1)
+        }[fault]
     elif fault in ("unsupported", "contradicted", "insufficient_evidence"):
-        rows[0]["decision"] = fault
+        rows["claim_4"]["decision"] = fault
     elif fault == "non_boolean":
         review["grounded"] = "true"
     else:
         review[fault] = False
-    queue.extend([(wire_draft(DRAFT), "stop"), (json.dumps(review), "stop")])
+    raw = json.dumps(review)
+    if fault == "duplicate":
+        raw = raw.replace('"claim_5"', '"claim_4"')
+    queue.extend([(wire_draft(OVERVIEW), "stop"), (raw, "stop")])
     with pytest.raises(model_pair.InferenceError):
         run()
     assert not queue and len(requests) == 2
@@ -154,10 +167,10 @@ def test_summary_review_error_is_terminal_and_private(exchange):
     error = httpx.Response(400, json={"error": {
         "code": "json_validate_failed", "message": "PRIVATE", "failed_generation": "PRIVATE",
     }})
-    queue.extend([(wire_draft(DRAFT), "stop"), (error, None)])
+    queue.extend([(wire_draft(OVERVIEW), "stop"), (error, None)])
     with pytest.raises(model_pair.InferenceError, match="HTTP 400 code json_validate_failed") as exc:
         run()
-    assert len(requests) == 2 and [r["schema"] for r in receipts] == ["Draft"]
+    assert len(requests) == 2 and [r["schema"] for r in receipts] == ["OverviewDraft"]
     assert "PRIVATE" not in str(exc.value) + repr(receipts)
 
 
@@ -176,20 +189,34 @@ def test_claim_review_checks_each_reference_and_preserves_context(exchange, monk
         dict(claim_id=i, decision="supported", evidence_ids=ids)
         for i, ids in enumerate([[2], [1], [1, 2, 3], [1]], 1)
     ]
-    if wrong == "number":
+    if not visual:
+        draft = dict(sections=[dict(line="Budget 24", excerpt_ids=[1, 3]),
+                               dict(line="Schedule 35", excerpt_ids=[2])],
+                     explanation=draft["explanation"], values=draft["values"])
         decisions[0]["evidence_ids"] = [1]
-    if wrong == "value":
+        decisions[1]["evidence_ids"] = [2]
         decisions[3]["evidence_ids"] = [2]
+    if wrong == "number":
+        decisions[0]["evidence_ids"] = [1] if visual else [3]
+    if wrong == "value":
+        decisions[3]["evidence_ids"] = [2] if visual else [1]
     rows.append(dict(rows[0], text="Subject to approval", page=4, chunk_index=3))
-    queue.extend([(wire_draft(draft), "stop"), (json.dumps(dict(VERDICT, decisions=decisions)), "stop")])
+    if not visual:
+        decisions[0]["evidence_ids"].append(0)
+        decisions = {f"claim_{row['claim_id']}": dict(decision=row["decision"], evidence_ids={
+            f"ref_{i}": ref for i, ref in enumerate(row["evidence_ids"], 1)})
+                     for row in decisions}
+    queue.extend([(wire_draft(draft), "stop"), (json.dumps(dict(VERDICT if visual else SUMMARY, decisions=decisions)), "stop")])
     question = "What figures are shown?" if visual else STRUCTURED_QUESTION
     if wrong != "none":
-        with pytest.raises(model_pair.InferenceError, match="missing from its cited evidence"):
+        reason = "literal_error" if wrong == "value" and not visual else "missing from its cited evidence"
+        with pytest.raises(model_pair.InferenceError, match=reason):
             run(question)
     else:
         result = run(question)
-        assert [s.page for s in result.sources] == [2, 1, 3]
-        assert [s.chunk_index for s in result.sources] == [1, 0, 2]
+        pages = [2, 1, 3] if visual else [1, 3, 2]
+        assert [s.page for s in result.sources] == pages
+        assert [s.chunk_index for s in result.sources] == [n - 1 for n in pages]
         assert receipts[-1]["decisions"] == {"supported": 4}
     payload = json.loads(requests[-1]["messages"][1]["content"])
     assert requests[-1]["response_format"]["json_schema"]["name"] == ("VisualReview" if visual else "SummaryReview")
@@ -202,7 +229,7 @@ def test_claim_review_checks_each_reference_and_preserves_context(exchange, monk
 def test_insufficient_summary_still_requires_independent_review(exchange):
     queue, requests, _, run = exchange
     empty = {"answers": []}
-    queue.extend([(json.dumps(empty), "stop"), (json.dumps(dict(VERDICT, decisions=[])), "stop")])
+    queue.extend([(json.dumps(empty), "stop"), (json.dumps(dict(SUMMARY, release_scope="abstain", decisions={})), "stop")])
     assert run().status == "insufficient"
     payload = json.loads(requests[-1]["messages"][1]["content"])
     assert payload["claims"] == payload["evidence"] == [] and payload["passages"]

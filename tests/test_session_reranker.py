@@ -9,6 +9,19 @@ from src.generation.evidence import select_context
 from src.ingestion.guarded import InvalidUpload
 
 
+def test_complementary_passage_keeps_both_parts_of_invoice_question():
+    # Query terms and scores observed on the real invoice, without field values.
+    question = "What is the amount in words and does it match the grand total?"
+    first = dict(text="Total amount in words", reranker_score=0.0012904)
+    table = dict(text="Grand total | Total amount in words", reranker_score=0.0000195)
+    ocr = dict(text=table["text"], reranker_score=0.000018)
+    hits = [first, table, ocr]
+    assert select_context(hits, question, 9) == [first, table]
+    assert select_context(hits, question, 1) == [first]
+    assert select_context(hits, "What is the amount in words?", 9) == [first]
+    assert select_context([first, dict(table, text="Grand total")], question, 9) == [first]
+
+
 @pytest.mark.parametrize("attribute", ["activation_fn", "default_activation_function"])
 @pytest.mark.parametrize("default", ["identity", "sigmoid"])
 def test_session_uses_one_sigmoid(monkeypatch, attribute, default):

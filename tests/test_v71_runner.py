@@ -1,6 +1,7 @@
 """Test the Windows runner without Docker, credentials or network access."""
 
 import io
+import json
 from zipfile import ZipFile
 
 import httpx
@@ -9,7 +10,7 @@ import pytest
 from scripts import check_v71, package_v71, validate_v71 as runner
 from src.generation.model_pair import GROQ, structured_output
 from src.verification import claims
-from src.verification.validator import SUMMARY_REVIEW, VISUAL_REVIEW
+from src.verification.validator import ANSWER_REVIEW, SUMMARY_REVIEW, VISUAL_REVIEW
 
 
 def test_offline_package_is_complete_and_detects_modified_files(tmp_path, monkeypatch):
@@ -106,8 +107,9 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
 
     def contract(mode):
         assert mode == "regression"
-        expected = ["Visual", "Draft", "VisualReview"] * 2 + ["Draft", "SummaryReview"] + ["Draft", "Verdict"] * 6
-        expected += ["Visual"] * 2 + ["Draft", "Verdict"] + ["Draft", "VisualReview"] * 3
+        items = [dict(claim_id=f"claim_{i}", field="answer", allowed_evidence_ids=[i]) for i in (1, 2)]
+        expected = ["Visual", "Draft", "VisualReview"] * 2 + ["OverviewDraft", "SummaryReview"] + ["Draft", "AnswerReview"] * 5 + ["Draft", "Verdict"]
+        expected += ["Visual"] * 2 + ["Draft", "AnswerReview"] + ["Draft", "VisualReview"] * 3
         assert tuple(expected) == runner.PLANS[mode]
         if stop == "repeat":
             expected[2] = "Draft"
@@ -118,13 +120,15 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
                     fmt = {"type": "json_object"}
                     model = GROQ if stop == "wrong_model" else GROQ_VISION
                 else:
-                    fmt = {"type": "json_schema", "json_schema": structured_output(getattr(
-                        claims if stage in ("SummaryReview", "VisualReview") else evidence, stage))}
+                    schema = (claims.summary_review_schema(items) if stage == "SummaryReview" else
+                              getattr(claims if stage in ("VisualReview", "AnswerReview") else evidence, stage))
+                    fmt = {"type": "json_schema", "json_schema": structured_output(schema)}
                     model = GROQ
                 client.post(runner.BASE + "/chat/completions", json={
                     "model": model, "response_format": fmt,
                     "messages": [{"content": {"Verdict": evidence.VERDICT_FORMAT, "SummaryReview": SUMMARY_REVIEW,
-                                                "VisualReview": VISUAL_REVIEW}.get(stage, "test")}],
+                                                "AnswerReview": ANSWER_REVIEW, "VisualReview": VISUAL_REVIEW}.get(stage, "test")},
+                                 {"content": json.dumps({"claims": items})}],
                 })
                 if stop == "incomplete":
                     return
@@ -167,7 +171,7 @@ def test_isolated_checks_skip_passed_workflows(monkeypatch, mode):
     monkeypatch.setattr(check_v71, "journey", lambda pool, live: seen.append(("remaining", live)))
     check_v71.check(mode)
     assert seen == ["catalog", (mode, True)]
-    assert runner.PLANS["summary"] == ("Draft", "SummaryReview")
+    assert runner.PLANS["summary"] == ("OverviewDraft", "SummaryReview")
     assert runner.PLANS["remaining"] == runner.PLANS["regression"][8:]
     assert len(runner.PLANS["remaining"]) == 22
 
@@ -186,9 +190,9 @@ def test_experience_and_pending_preserve_order_and_quota(monkeypatch, mode, flag
     monkeypatch.setattr(check_v71, "journey", lambda pool, live, **kwargs: seen.append((live, kwargs)))
     check_v71.check(mode)
     assert seen == ["catalog", (True, flags)]
-    assert runner.PLANS["experience"] == ("Draft", "Verdict")
+    assert runner.PLANS["experience"] == ("Draft", "AnswerReview")
     assert runner.PLANS["unsupported"] == ("Draft", "Verdict")
-    assert runner.PLANS["final"] == ("Visual", "Visual", "Draft", "Verdict") + ("Draft", "VisualReview") * 3
+    assert runner.PLANS["final"] == ("Visual", "Visual", "Draft", "AnswerReview") + ("Draft", "VisualReview") * 3
     assert runner.UNSUPPORTED + runner.FINAL == runner.PENDING[2:]
     assert len(runner.PLANS["pending"]) == 16
     assert runner.PLANS["experience"] + runner.PLANS["pending"] == runner.PLANS["remaining"][4:]

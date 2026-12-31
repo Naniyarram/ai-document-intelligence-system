@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
+from src.ingestion.guarded import check
 from src.retrieval.hybrid_retriever import HybridRetriever
 
 
@@ -88,17 +89,17 @@ def search(pipe, names, question, *, reranker=None, top_k=2):
             top_k=top_k,
             **({"fusion": "rrf"} if reranker is not None else {}),
         )
-        if reranker is not None and (
-            not hits or any("reranker_score" not in h for h in hits)
-        ):
-            raise ValueError("Reranked evidence unavailable")
+        if reranker is not None:
+            check(hits and all("reranker_score" in h for h in hits),
+                  "No verified search results for one selected document. Check its extracted text.")
         for hit in hits:
-            meta = hit["metadata"]
+            # A display label belongs to this request, never to the indexed hit.
+            meta = dict(hit["metadata"])
             if reranker is not None:
                 uid = pipe.collection_ids[name]
-                if meta.get("source_file") != uid:
-                    raise ValueError("Search returned evidence outside the selected document.")
+                check(meta.get("source_file") == uid and meta.get("document_id", uid) == uid,
+                      "Search returned evidence outside the selected document.")
                 meta["document_id"] = uid
             meta["source_file"] = name
-            evidence.append(hit)
+            evidence.append(dict(hit, metadata=meta))
     return evidence

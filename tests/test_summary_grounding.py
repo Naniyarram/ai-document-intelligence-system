@@ -35,6 +35,10 @@ def run_summary(monkeypatch, resume, replies, calls, receipts):
     def respond(model, prompt, context, schema, history):
         assert model == evidence.GROQ
         reply = replies[len(calls)]
+        if schema.__name__ == "AnswerReview":
+            reply = schema(**reply.model_dump(), decisions=[
+                dict(claim_id=c["claim_id"], decision="supported", evidence_ids=[1])
+                for c in context["claims"]])
         assert isinstance(reply, schema)
         calls.append((prompt, context))
         history.append(dict(schema=schema.__name__))
@@ -42,6 +46,7 @@ def run_summary(monkeypatch, resume, replies, calls, receipts):
 
     monkeypatch.setattr(evidence, "passages", lambda *args: [resume])
     monkeypatch.setattr(evidence, "ask_model", respond)
+    monkeypatch.setattr("src.verification.validator.ask_model", respond)
     workspace = SimpleNamespace(touch=lambda: None, collection_ids={resume["document"]: "doc-id"})
     return evidence.answer(workspace, [resume["document"]], SUMMARY_CASE[1], receipts)
 
@@ -54,7 +59,7 @@ def test_summary_rejects_combined_value_before_review(monkeypatch, resume):
         evidence.validated(first, [resume], [resume["document"]])
     second = draft("Data Engineer", "Harbor Labs")
     result = run_summary(monkeypatch, resume, [first, second, reviewed()], calls, receipts)
-    assert [r["schema"] for r in receipts] == ["Draft", "Draft", "Verdict"]
+    assert [r["schema"] for r in receipts] == ["Draft", "Draft", "AnswerReview"]
     assert receipts[0]["grounded"] is False and receipts[0]["field"] == "values"
     assert calls[0][1] == calls[1][1] and calls[0][0] != calls[1][0]
     assert combined not in repr((receipts, calls))
@@ -88,7 +93,7 @@ def test_valid_summary_needs_no_second_draft(monkeypatch, resume):
     calls, receipts = [], []
     result = run_summary(monkeypatch, resume, [draft("Harbor Labs"), reviewed()], calls, receipts)
     assert result.status == "supported"
-    assert [r["schema"] for r in receipts] == ["Draft", "Verdict"]
+    assert [r["schema"] for r in receipts] == ["Draft", "AnswerReview"]
 
 
 def test_summary_abstention_requires_review(monkeypatch, resume):

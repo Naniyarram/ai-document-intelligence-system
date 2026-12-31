@@ -1,5 +1,6 @@
 """Public document controls. Keep the raw filename out of markdown and disk paths."""
 
+import logging
 import os
 import time
 
@@ -99,6 +100,8 @@ def process(files, consent):
                     receipts = []
 
                     def analyze(page):
+                        if os.getenv("DOCAI_SUMMARY_QUESTION"):
+                            raise InvalidUpload("This diagnostic accepts text only. Start --documents for visual analysis.")
                         if not consent:
                             raise InvalidUpload(
                                 "Visual pages detected. Confirm Groq image processing and submit again."
@@ -106,9 +109,12 @@ def process(files, consent):
                         analyze_visual(page, receipts)
 
                     try:
-                        summary = s.pipeline.upload(name, mime, data, status.write, vision=analyze)
+                        text_only = not consent and name.lower().endswith(".pdf") and not os.getenv("DOCAI_SUMMARY_QUESTION")
+                        summary = s.pipeline.upload(name, mime, data, status.write, vision=analyze,
+                                                    native_only=text_only)
                     except InferenceError as exc:
-                        failures.append((position, f"Vision verification failed. {exc}"))
+                        hint = " For a readable PDF, clear visual consent to use embedded text only." if name.lower().endswith(".pdf") else ""
+                        failures.append((position, f"Vision verification failed. {exc}{hint}"))
                         status.update(label="Vision verification failed", state="error")
                         continue
                     summary["calls"] = receipts
@@ -118,8 +124,10 @@ def process(files, consent):
                 failures.append((position, str(exc)))
                 status.update(label="Document rejected", state="error")
                 continue
-            except Exception:
-                failures.append((position, "Indexing failed. Retry with a smaller file or clear the session."))
+            except Exception as exc:
+                logging.getLogger(__name__).error("Upload UI stopped file=%d error=%s",
+                                                  position, type(exc).__name__)
+                failures.append((position, "Upload interrupted. Check the session before resubmitting."))
                 status.update(label="Processing failed", state="error")
                 continue
             added.append(name)
@@ -135,6 +143,12 @@ def process(files, consent):
 
 def documents():
     st.title("Documents")
+    summary_check = bool(os.getenv("DOCAI_SUMMARY_QUESTION"))
+    if summary_check:
+        st.info("Fixed summary diagnostic for a text document. Start --documents for normal uploads and questions.")
+    if os.getenv("DOCAI_SYNTHETIC_CHECK") == "1":
+        st.info("Restricted SQL comparison test. Only the two supplied profiles are accepted. "
+                "Start --documents for other files.")
     s = st.session_state
     st.caption(
         f"Up to {MAX_DOCS} files per session, {MAX_MB} MiB each. PDFs up to 15 pages. English OCR."
@@ -149,9 +163,11 @@ def documents():
                 "Choose documents", type=list(MIME), max_upload_size=MAX_MB,
                 accept_multiple_files=True
             )
-            consent = not AI or st.checkbox(
+            consent = not summary_check and (not AI or st.checkbox(
                 "I agree to send visual pages to Groq for analysis. Upload up to three visual pages per document."
-            )
+            ))
+            if AI and not summary_check:
+                st.caption("Leave unchecked to use embedded PDF text and tables only. Scans require visual processing.")
             submit = st.form_submit_button("Process document", type="primary")
         if submit:
             if not files:
@@ -179,14 +195,17 @@ def documents():
             f"{summary['pages']} readable pages or sections · {summary['chunks']} indexed passages · "
             f"{summary['ocr']} with OCR · {summary['tables']} table sections"
         )
+        if summary.get("visual_skipped"):
+            st.warning("Embedded text and tables only. Images and charts were not analyzed.")
         if AI and summary["ocr"]:
             st.caption(
                 f"{summary['visuals']} visual pages analyzed with Qwen 3.8 27B. Check visual interpretations against the original."
             )
-            for receipt in summary.get("calls", []):
-                st.text(
-                    f"{receipt['provider']} · {receipt['requested']} · HTTP {receipt['http']} · {receipt['schema']} validated"
-                )
+            with st.expander("Technical diagnostics"):
+                for receipt in summary.get("calls", []):
+                    st.text(
+                        f"{receipt['provider']} · {receipt['requested']} · HTTP {receipt['http']} · {receipt['schema']} validated"
+                    )
         with st.container(horizontal=True):
             link("Ask a question", "Ask", "search", name, True)
             link("Extract fields", "Extract", "fact_check", name)

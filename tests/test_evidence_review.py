@@ -22,10 +22,16 @@ def run(monkeypatch, rows, draft, checks, receipts, trace):
         history.append(dict(schema=schema.__name__))
         if schema is rag.Draft:
             return draft
+        if schema.__name__ == "AnswerReview":
+            return schema(**checks, decisions=[
+                dict(claim_id=c["claim_id"], decision="supported",
+                     evidence_ids=[1 if c["field"] == "answer" else len(draft.citations)])
+                for c in payload["claims"]])
         assert schema is rag.Verdict
         return rag.Verdict(**checks)
 
     monkeypatch.setattr(rag, "ask_model", respond)
+    monkeypatch.setattr("src.verification.validator.ask_model", respond)
     return rag.answer_v7(pipe, names, "Where did the team meet?", receipts,
                       on_review=lambda *args: trace.append(args))
 
@@ -46,8 +52,9 @@ def test_repeated_passage_retains_one_id_and_all_verified_quotes(monkeypatch):
     retrieved, original, payload, verdict = trace[0]
     assert retrieved == rows and verdict == PASS
     assert original["citations"][0]["quote"] == "Cafe\u0301\n Central"
-    assert payload["passages"] == [dict(passage=2, document="A", text=rows[1]["text"],
-                                        cited_excerpts=["Café Central", "on Monday"])]
+    assert payload["passages"][1] == dict(passage=2, document="A", text=rows[1]["text"])
+    assert [(e["passage"], e["quote"]) for e in payload["evidence"]] == [(2, "Café Central"), (2, "on Monday")]
+    assert result.section_sources == [[1]] and result.explanation_sources == [2]
     assert payload["proposal"]["citations"] == [
         dict(passage=2, quote=s.quote) for s in result.sources
     ]
@@ -83,7 +90,7 @@ def test_each_review_failure_blocks_release(monkeypatch, field, status):
     with pytest.raises(rag.InferenceError, match="evidence review rejected"):
         run(monkeypatch, rows, draft, checks, receipts, trace)
     assert trace[0][2]["passages"][0]["text"] == rows[0]["text"]
-    assert [r["schema"] for r in receipts] == ["Draft", "Verdict"]
+    assert [r["schema"] for r in receipts] == ["Draft", "AnswerReview" if status == "supported" else "Verdict"]
     assert receipts[-1]["review"] == checks
     assert "Station" not in repr(receipts)
 
