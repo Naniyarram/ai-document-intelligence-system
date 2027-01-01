@@ -281,6 +281,82 @@ def test_strict_overview_wire_contract():
     assert section["properties"]["excerpt_ids"]["items"] == {"type": "integer"}
 
 
+def summary_row(text):
+    return dict(document="private.pdf", document_id="local-id", page=1, chunk_index=0,
+                formatted=text, text=evidence.normalize(text), visual=False)
+
+
+@pytest.mark.parametrize("text", [
+    "Warranty\nCoverage lasts 12 months.",
+    "Warranty\nCoverage lasts 12 months.\n\nWarranty\nConditions apply.",
+    "Warranty\nCoverage lasts 12 months.\n\nSee the agreement for exclusions.",
+])
+def test_single_topic_needs_only_one_verified_finding(exchange, monkeypatch, text):
+    run, replies, requests, _ = exchange
+    monkeypatch.setattr(evidence, "passages", lambda *args: [summary_row(text)])
+    content = dict(sections=[dict(line="Warranty: 12 months", excerpt_ids=[1])],
+                   explanation="The agreement states the coverage period.", values=[])
+    replies.extend([dict(answers=[content]), dict(REVIEW, decisions={
+        f"claim_{i}": dict(decision="supported", evidence_ids=refs(1)) for i in (1, 2)})])
+    result = run("Provide a structured summary of this agreement.")
+    assert "headings" not in requests[0][1]
+    assert result.status == "supported" and result.answer == "Warranty: 12 months"
+    assert result.section_sources == [[1]]
+
+
+def test_two_column_summary_requires_two_topics_even_with_one_excerpt(exchange, monkeypatch):
+    from scripts.check_intelligence import verify_calls
+    from scripts.check_user_documents import STRUCTURED_QUESTION, column_resume
+    from src.ingestion.guarded import parse
+
+    run, replies, requests, receipts = exchange
+    page, = parse("profile.pdf", "application/pdf", column_resume())
+    monkeypatch.setattr(evidence, "passages", lambda *args: [summary_row(page["text"])])
+    content = dict(first_topic=dict(line="Education: Northbridge College", excerpt_ids=[1]),
+                   second_topic=dict(line="Experience: Beacon Systems", excerpt_ids=[1]),
+                   additional_topics=[], explanation="The profile lists education and employment.", values=[])
+    replies.extend([dict(answers=[content]), dict(REVIEW, decisions={
+        f"claim_{i}": dict(decision="supported", evidence_ids=refs(1)) for i in (1, 2, 3)})])
+    result = run(STRUCTURED_QUESTION)
+    verify_calls(receipts, visual=False, summary=True)
+    assert requests[0][1]["headings"] == ["Education", "Experience"]
+    assert len(requests[0][1]["excerpts"]) == 1
+    assert result.answer.splitlines() == ["Education: Northbridge College", "Experience: Beacon Systems"]
+    assert result.section_sources == [[1], [1]]
+    source, = result.sources
+    assert (source.page, source.chunk_index, source.document_id) == (1, 0, "local-id")
+    assert "Northbridge College" in source.quote and "Beacon Systems" in source.quote
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong_id", "wrong_number", "rejected"])
+def test_multi_topic_summary_still_requires_independent_support(exchange, monkeypatch, fault):
+    run, replies, requests, _ = exchange
+    row = summary_row("Methods\nInspected 20 units.\n\nResults\nFound 3 defects.")
+    monkeypatch.setattr(evidence, "passages", lambda *args: [row])
+    fmt = model_pair.structured_output(evidence.MultiTopicDraft)
+    item = fmt["schema"]["properties"]["answers"]["items"]
+    assert fmt["strict"] and {"first_topic", "second_topic"} <= set(item["required"])
+    content = dict(first_topic=dict(line="Methods: inspected 20 units", excerpt_ids=[1]),
+                   second_topic=dict(line="Results: 3 defects", excerpt_ids=[1]),
+                   additional_topics=[], explanation="The report states the findings.", values=[])
+    replies.append(dict(answers=[content]))
+    if fault == "missing":
+        del content["second_topic"]
+    elif fault == "duplicate":
+        content["second_topic"] = content["first_topic"]
+    elif fault == "wrong_id":
+        content["second_topic"]["excerpt_ids"] = [2]
+    elif fault == "wrong_number":
+        content["second_topic"]["line"] = "Results: 4 defects"
+    else:
+        decisions = {f"claim_{i}": dict(decision="supported", evidence_ids=refs(1)) for i in (1, 2, 3)}
+        decisions["claim_2"] = dict(decision="unsupported", evidence_ids=refs(0))
+        replies.append(dict(REVIEW, decisions=decisions))
+    with pytest.raises(model_pair.InferenceError):
+        run()
+    assert len(requests) == (2 if fault == "rejected" else 1)
+
+
 @pytest.mark.parametrize("reason", ["unsupported", "contradicted", "insufficient_evidence"])
 @pytest.mark.parametrize("claim_id", [1, 2, 3, 4])
 def test_partial_requires_independent_support_and_explicit_approval(exchange, reason, claim_id):
@@ -480,12 +556,42 @@ def test_numeric_mismatch_is_private_and_never_reassigned(exchange, line, locati
 
 @pytest.mark.parametrize("marker", ["[E2021]", "[2021]", "excerpt 2021", "[E2, E2021]"])
 def test_inline_citation_cannot_impersonate_a_supported_number(exchange, marker):
-    run, replies, requests, _ = exchange
+    run, replies, requests, receipts = exchange
     sections = [dict(line="Education " + marker, excerpt_ids=[2])]
     replies.append(dict(answers=[dict(CONTENT, sections=sections)]))
     with pytest.raises(evidence.PassageCitationError):
         run()
     assert len(requests) == 1
+    assert (receipts[0]["field"], receipts[0]["section"]) == ("line", 1)
+
+
+@pytest.mark.parametrize("marker", ["[E1]", "[1]", "excerpt 1", "passage #1"])
+def test_summary_explanation_cannot_add_references(exchange, marker):
+    from scripts.check_user_documents import STRUCTURED_QUESTION
+
+    run, replies, requests, receipts = exchange
+    text = "Private wording " + marker
+    replies.append(dict(answers=[dict(CONTENT, explanation=text)]))
+    with pytest.raises(evidence.PassageCitationError) as failure:
+        run(STRUCTURED_QUESTION)
+    assert [stage for stage, _ in requests] == ["OverviewDraft"]
+    assert failure.value.reason == "inline citation outside excerpt_ids"
+    assert receipts[0]["field"] == "explanation" and "section" not in receipts[0]
+    assert receipts[0]["grounded"] is False
+    assert text not in repr(receipts)
+
+
+@pytest.mark.parametrize("schema,prompt", [
+    (evidence.OverviewDraft, evidence.OVERVIEW_PROMPT),
+    (evidence.AnalysisDraft, evidence.ANALYSIS_PROMPT),
+])
+def test_excerpt_contract_applies_to_both_prose_fields(schema, prompt):
+    definitions = schema.model_json_schema()["$defs"]
+    content = definitions["OverviewContent" if schema is evidence.OverviewDraft else "Findings"]
+    line = definitions["OverviewSection"]["properties"]["line"]
+    explanation = content["properties"]["explanation"]
+    for instruction in (prompt, line["description"], explanation["description"]):
+        assert "excerpt_ids" in instruction and "without inline citations" in instruction
 
 
 @pytest.mark.parametrize("amount", ["12 %", "12\u00a0%", "12%"])

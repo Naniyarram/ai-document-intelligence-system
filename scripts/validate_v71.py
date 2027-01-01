@@ -228,8 +228,11 @@ def inside(mode):
                     require(len(items) <= 25 and all(row["claim_id"] == f"claim_{i}"
                             for i, row in enumerate(items, 1)), "Unexpected summary claim keys.")
                     schema = claims.summary_review_schema(items)
+                elif stage == "OverviewDraft":
+                    # The packaged two-column fixture must use the multi-topic contract.
+                    schema = evidence.MultiTopicDraft
                 else:
-                    schema = getattr(evidence if stage in ("Draft", "Verdict", "OverviewDraft") else claims, stage)
+                    schema = getattr(evidence if stage in ("Draft", "Verdict") else claims, stage)
                 expected = {"type": "json_schema", "json_schema": structured_output(schema)}
                 model = GROQ
             if stage == "Verdict":

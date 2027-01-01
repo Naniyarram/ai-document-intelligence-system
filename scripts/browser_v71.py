@@ -99,7 +99,8 @@ os.environ["DOCAI_SUMMARY_QUESTION"] = question
 
 def inspect_draft(response, payload):
     raw = response.json()["choices"][0]["message"]["content"]
-    draft = model_pair.decode_output(raw, ev.OverviewDraft)
+    schema = ev.MultiTopicDraft if "headings" in payload else ev.OverviewDraft
+    draft = model_pair.decode_output(raw, schema)
     excerpts = {row["excerpt_id"]: row["text"] for row in payload["excerpts"]}
     if not draft.answers:
         print("AUDIT abstention proposed", flush=True)

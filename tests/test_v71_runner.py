@@ -90,7 +90,7 @@ def test_regression_dispatch_excludes_completed_comparisons(monkeypatch):
     assert events == ["catalog", "visuals", ("summary", True), ("journey", True)]
 
 
-@pytest.mark.parametrize("stop", ["complete", "repeat", "incomplete", "wrong_model"])
+@pytest.mark.parametrize("stop", ["complete", "repeat", "incomplete", "wrong_model", "wrong_summary"])
 def test_regression_budget_and_stage_order(monkeypatch, stop):
     import os
     from src.generation import evidence
@@ -122,6 +122,8 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
                 else:
                     schema = (claims.summary_review_schema(items) if stage == "SummaryReview" else
                               getattr(claims if stage in ("VisualReview", "AnswerReview") else evidence, stage))
+                    if stage == "OverviewDraft" and stop != "wrong_summary":
+                        schema = evidence.MultiTopicDraft
                     fmt = {"type": "json_schema", "json_schema": structured_output(schema)}
                     model = GROQ
                 client.post(runner.BASE + "/chat/completions", json={
@@ -142,7 +144,8 @@ def test_regression_budget_and_stage_order(monkeypatch, stop):
     else:
         with pytest.raises(SystemExit, match="blocked|Missing provider|Unexpected model"):
             runner.inside("regression")
-    assert sent == ["GET"] + ["POST"] * {"complete": 30, "repeat": 2, "wrong_model": 0, "incomplete": 1}[stop]
+    sent_before_stop = {"complete": 30, "repeat": 2, "wrong_model": 0, "incomplete": 1, "wrong_summary": 6}
+    assert sent == ["GET"] + ["POST"] * sent_before_stop[stop]
     assert "GROQ_API_KEY" not in os.environ
     assert httpx.Client.send is offline
 
