@@ -5,9 +5,14 @@ from src.telemetry import timed
 # STAGE 5 — Hybrid Retrieval: BM25 + Dense + Reranker
 
 
+import re
 from typing import List
 from loguru import logger
 from config import Config
+
+
+def terms(text):
+    return re.findall(r"[^\W_]+(?:[.\-][^\W_]+)*[+#]*", text.casefold())
 
 
 class HybridRetriever:
@@ -44,11 +49,11 @@ class HybridRetriever:
             return None
 
         try:
-            from rank_bm25 import BM25Okapi
+            from rank_bm25 import BM25Okapi, BM25Plus
 
             # Tokenise every chunk text
             chunk_token_pairs = [
-                (chunk, chunk.text.lower().split())
+                (chunk, terms(chunk.text))
                 for chunk in chunks
                 if chunk.text
             ]
@@ -68,7 +73,9 @@ class HybridRetriever:
 
             self.bm25_chunks = [chunk for chunk, _ in chunk_token_pairs]
             tokenized = [tokens for _, tokens in chunk_token_pairs]
-            index = BM25Okapi(tokenized)
+            # Okapi IDF is non-positive for every term in a one- or two-chunk
+            # corpus. BM25+ with zero delta scores only actual token matches.
+            index = BM25Plus(tokenized, delta=0) if len(tokenized) <= 2 else BM25Okapi(tokenized)
             logger.info(f"BM25 index ready: {len(tokenized)} documents")
             return index
 
@@ -163,7 +170,7 @@ class HybridRetriever:
         if not self.bm25_index or not self.chunks:
             return []
 
-        tokenized_query = query.lower().split()
+        tokenized_query = terms(query)
         if not tokenized_query:
             return []
 

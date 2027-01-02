@@ -68,6 +68,7 @@ class Provider:
         schema: type[BaseModel] | None = None,
         *,
         verify_identity=False,
+        output_schema=None,
         receipt=None,
     ):
         if not self.enabled or not self.key:
@@ -77,7 +78,10 @@ class Provider:
         if verify_identity:
             retries = 0
             if self.name == "groq":
-                body["response_format"] = {"type": "json_object"}
+                if output_schema is not None:
+                    body["response_format"] = {"type": "json_schema", "json_schema": output_schema}
+                else:
+                    body["response_format"] = {"type": "json_object"}
                 body["reasoning_effort"] = "none" if self.model == GROQ_VISION else "low"
                 body["temperature"] = 0
         for attempt in range(retries + 1):
@@ -113,14 +117,19 @@ class Provider:
                         if actual not in allowed:
                             reason = "unexpected_model"
                             raise ValueError()
-                        if data["choices"][0].get("finish_reason") != "stop":
-                            reason = "incomplete_response"
+                        finish = data["choices"][0].get("finish_reason")
+                        if finish != "stop":
+                            reason = "token_limit" if finish == "length" else "incomplete_response"
                             raise ValueError()
                     tokens = data.get("usage") or {}
                     for key in ("prompt_tokens", "completion_tokens"):
                         if isinstance(tokens.get(key), int):
                             event[key] = tokens[key]
-                    content = data["choices"][0]["message"]["content"].strip()
+                    message = data["choices"][0]["message"]
+                    if message.get("refusal"):
+                        reason = "refusal"
+                        raise ValueError()
+                    content = message["content"].strip()
                     if not content:
                         raise ValueError()
                     result = schema.model_validate_json(content) if schema else content
@@ -131,6 +140,8 @@ class Provider:
                             returned=data.get("model"),
                             http=status,
                             validated=bool(schema),
+                            finish="stop" if verify_identity else None,
+                            **{k: event[k] for k in ("prompt_tokens", "completion_tokens") if k in event},
                         )
                     event["outcome"] = "ok"
                     return result
