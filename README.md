@@ -1,165 +1,164 @@
-# AI Document Intelligence System
+# AI Document Intelligence System · V7.2
 
-[Streamlit demo](https://ai-document-platform.streamlit.app/) · [Repository audit](docs/audit.md) · [Validation log](docs/progress.md) · [Azure checklist](docs/azure.md)
+[![CI](https://github.com/Naniyarram/ai-document-intelligence-system/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Naniyarram/ai-document-intelligence-system/actions/workflows/ci.yml) `Python 3.11` `Multimodal RAG` `Azure Container Apps`
 
-An invoice may look plausible while disagreeing with its order and receipt. This project combines search, typed extraction and deterministic comparisons so a reviewer can trace exceptions back to a document, correct a value and compare revisions. The linked public demo may run an earlier revision.
+**Trace each answer to the passages that support it.** V7.2 uses multimodal retrieval-augmented generation (RAG) to answer questions, summarize documents and compare records. It combines local hybrid search with Groq-hosted models, then checks each claim against its own citations before release.
 
-![Sample question and source references](docs/screenshots/question.png)
+[Explore the Streamlit demo](https://ai-document-platform.streamlit.app/) · [Retrieval results](#retrieval-evaluation) · [Architecture](#system-architecture) · [Run locally](#run-v72-locally) · [GitHub repository](https://github.com/Naniyarram/ai-document-intelligence-system)
 
-## Architecture
+The public demo may run an earlier build. The V7.2 Azure pilot requires authorized Microsoft sign-in.
+
+> **Why check individual claims?** An invoice lists a ₹34 subtotal, ₹6.12 tax and a ₹40.12 grand total in the same passage. A model can cite the right passage and still report ₹6.12 as the total. The [verifier](src/verification/validator.py) checks the amount against its field label and [rejects that swap](tests/test_v72.py).
+
+## Key capabilities
+
+- **Ask a focused question.** Inspect the cited document, page or logical section, excerpt and extraction method.
+- **Summarize across sections.** Follow each finding to its supporting excerpts. A partial summary is labelled and includes only approved findings.
+- **Read mixed documents.** Use embedded PDF text and tables or opt into visual processing for scanned pages. Office files, images, CSV, Markdown and plain text are also supported.
+- **Compare and evaluate.** Check differences across up to three documents, extract structured fields and inspect the evidence behind rubric scores.
+
+## Demo and screenshots
+
+Open the sample agreement and ask **“What is the fixed fee?”** Check the **$84,200.00** figure against the compensation clause on logical page 6. Then inspect the payment schedule to distinguish the fee from its installments.
+
+![Sample agreement in local excerpt mode showing the fixed fee and expandable source pages](docs/screenshots/question.png)
+
+These screenshots show the repository’s local workspace. The pilot uses a separate session interface.
+
+| [Contract extraction](docs/screenshots/extraction.png) | [Three-way comparison](docs/screenshots/compare.png) |
+| --- | --- |
+| Inspect the issue date, fee and payment terms alongside their source pages. | Trace a quantity difference of 12 ordered, 12 received and 14 invoiced. |
+
+## Retrieval evaluation
+
+**The final context included the labelled page for all 21 questions.** The [offline benchmark](scripts/evaluate_user_retrieval.py) searched five synthetic documents, one document at a time, with one target page per question. It ran without a generation model, so these results measure evidence retrieval only. [View the CI run](https://github.com/Naniyarram/ai-document-intelligence-system/actions/runs/53237354957/job/164865064968).
+
+| Retrieval stage | Hit@1 | Hit@3 | MRR |
+| --- | ---: | ---: | ---: |
+| BM25 | 76.2% | 76.2% | 0.762 |
+| Dense search | 95.2% | 100.0% | 0.976 |
+| Reciprocal rank fusion (RRF) | 90.5% | 95.2% | 0.940 |
+| RRF + cross-encoder reranking | 95.2% | 95.2% | 0.964 |
+
+**Hit@k** measures how often a passage from the target page appears in the first *k* results. **Mean reciprocal rank (MRR)** averages the reciprocal of the first matching rank, with zero for a miss.
+
+**What the comparison shows.** Dense search had the highest MRR on this small set. Reranking raised first-place hits from 19 to 20 compared with RRF alone.
+
+**Why context selection matters.** For “How were observations collected?”, the target page ranked fourth after reranking. A top-three cutoff would have dropped it. The [context selector](src/generation/evidence.py) kept four passages, including the one from page 2.
+
+In a separate overview check, the selected passages covered all 15 pages of a synthetic report. The check measured page coverage before generation.
+
+## System architecture
+
+The Streamlit pilot calls the Python backend directly. Python tracks document identity, resolves citations to source text and decides which claims to display. Groq models interpret approved page images, draft answers and review claims. The diagram follows a single-document question.
 
 ```mermaid
-flowchart LR
-  UI[Streamlit] --> J[Upload and job registry]
-  API[FastAPI] --> J
-  J --> S[(Shared documents and revisions)]
-  J --> R[Redis]
-  R --> W[Celery worker]
-  W --> P[PyMuPDF and Office parsers]
-  P --> V[Tesseract or approved vision]
-  V --> C[Table-aware chunking]
-  C --> E[Local embeddings]
-  E --> DB[(Chroma service)]
-  DB --> H[BM25 plus dense search and optional reranker]
-  H --> Q[Local excerpts or approved LLM]
-  Q --> API
-  Q --> UI
-  UI --> X[Typed extraction and comparison]
-  X --> A[Human decisions and history]
-  A --> S
+flowchart TD
+    UI["Streamlit · upload and ask"] --> S["Python backend · session and guarded parsing"]
+    S --> P["Native text, tables and OCR"]
+    S -->|Visual consent| V["Groq · Qwen vision"]
+    P --> C["Chunks with document, page and source layer"]
+    V --> C
+    C --> B["BM25 keyword search"]
+    C --> D["MiniLM vectors · ChromaDB"]
+    B --> R["Rank fusion and cross-encoder reranking"]
+    D --> R
+    R -->|Text consent| G["Groq · GPT-OSS draft from selected evidence"]
+    G --> L["Python · validate schema and citations"]
+    L -->|Valid| M["GPT-OSS claim review and local evidence checks"]
+    L -->|Invalid| N["Withhold answer"]
+    M -->|Insufficient support| N
+    M -->|Approved scope| Y["Cited answer or labelled partial summary"]
 ```
 
-Streamlit and FastAPI use the same Python pipeline and storage conventions. In queue mode each submits directly to Celery. Streamlit also has a standalone mode for the sample and small local uploads. The sample follows the same processing path as an upload in either mode. The API requires the queue stack for ingestion. User sessions do not share a conversation.
+### How a question becomes a cited answer
 
-## Run locally
+1. **Parse and index.** A separate process validates uploads, extracts native text and tables, and runs English OCR where needed. The chunker keeps headers with table rows where possible. The backend reads each temporary Chroma collection back to check indexed text and metadata against the original chunks.
+2. **Retrieve and rerank.** BM25 targets exact identifiers. Dense search finds related wording. [RRF](src/retrieval/hybrid_retriever.py) sums `1 / (60 + rank)` across lists so the system can combine rankings with different score scales. A cross-encoder scores each question–passage pair.
+3. **Select evidence.** Focused questions prioritize relevant passages. Overviews sample across pages. The backend verifies document, page and chunk identity before assigning passage IDs for the request.
+4. **Draft and verify.** GPT-OSS returns structured output. A second call reviews each claim against its allowed evidence. Python rejects missing decisions, invalid references and unsupported numbers. Focused answers require support for every claim. Overviews can retain approved sections with a partial-summary label.
 
-Use Python 3.11, Streamlit 1.68 or newer and install Tesseract with English data for OCR. No provider key is needed for the sample.
+## Engineering challenges and decisions
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r requirements.txt pytest ruff
-LOCAL_HASH_EMBEDDINGS=1 DISABLE_RERANKER=1 streamlit run app.py
-```
+| Failure mode | Design decision |
+| --- | --- |
+| A model paraphrases a quote or changes a date. | For overviews, the model selects excerpt IDs. [Python retrieves the original text](src/generation/evidence.py) and checks each section’s numbers against its own citations. |
+| OCR reads an invoice ID differently from the embedded text and table. | [Typed extraction](src/extraction/structured.py) preserves each source layer, flags the conflict and leaves the field unset. Two matching copies cannot overrule the disagreement. |
+| A readable PDF contains graphics that would trigger a vision call. | [Text-only processing](src/ingestion/guarded.py) uses embedded text and tables. An unreadable page blocks this mode. Visual analysis requires separate consent. |
+| One document dominates the search results. | [Comparison retrieval](src/comparison.py) searches each document separately. The app reserves context space for every selected source and checks each passage against its document ID. |
+| Invoice totals have different currencies. | For supported [invoice comparison questions](src/verification/totals.py), the model selects evidence and Python compares unambiguous totals with `Decimal`. Mixed currencies block ordering and conversion. |
 
-For full local services use Docker Compose v2.24 or later. Ports 8501 and 8080 are bound to loopback. The image includes Tesseract. The worker uses a single process slot. Named volumes retain documents, queue and vectors.
+## Multi-document intelligence
+
+| Task | How the system handles it |
+| --- | --- |
+| Compare two résumés | Links each claim to the relevant candidate’s evidence. Review instructions distinguish explicit target roles from technical specializations. |
+| Reconcile business records | Typed extraction links fields to pages. The local workspace compares an order, receipt and invoice for quantity and total discrepancies. |
+| Evaluate against a rubric | Set up to seven criteria with weights totaling 100. Python computes weighted scores from reviewed ratings. Missing evidence leaves the affected score unset and blocks ranking. |
+
+## Technology stack
+
+| Layer | Implementation and responsibility |
+| --- | --- |
+| Application | Python 3.11, Streamlit and Pydantic for session workflows and typed model responses |
+| Document processing | PyMuPDF, Tesseract and LangChain text splitters for extraction, OCR and chunking |
+| Search | `rank-bm25`, Sentence Transformers `all-MiniLM-L6-v2` and ChromaDB for lexical and vector retrieval |
+| Reranking | `cross-encoder/ms-marco-MiniLM-L-6-v2` for joint question–passage scoring |
+| Inference | Groq via HTTPX, `qwen/qwen3.8-27b` for visual analysis and `openai/gpt-oss-120b` for drafting and review |
+| Services and delivery | FastAPI and Uvicorn for the separate REST service, Docker for packaging, GitHub Actions for CI and Azure Container Apps for the pilot |
+
+## Run V7.2 locally
+
+From the repository root with Docker running, follow the [CI image build sequence](.github/workflows/ci.yml). These builds download dependencies and model weights. For generated answers, set `GROQ_API_KEY` in your shell before starting the container.
 
 ```bash
 docker build -t document-platform:dev .
-docker compose up -d --no-build
-python -m scripts.smoke
-docker compose stop
+docker build -f deploy/uploads/ci-models.Dockerfile -t docai-models:ci .
+docker build -f deploy/uploads/Dockerfile --build-arg BASE=docai-models:ci -t docai-uploads:ci .
+docker build -f deploy/intelligence/Dockerfile --build-arg BASE=docai-uploads:ci -t docai-intelligence:ci .
+docker run --rm -p 127.0.0.1:8501:8501 -e GROQ_API_KEY docai-intelligence:ci
 ```
 
-The smoke client needs Python and httpx. On machines using a private TLS trust chain, pass `--secret id=ca,src=/etc/ssl/certs/ca-certificates.crt` to docker build with the appropriate trusted certificate bundle. The build does not retain that mount.
+Open `http://127.0.0.1:8501`. Use non-sensitive samples. Parsing, OCR and retrieval run on the application host. Text consent sends the question and selected passages to Groq. Visual consent separately permits sending page images.
 
-## Streamlit walkthrough
-
-Start in **Documents**. On a phone, use the top-left control to open the sidebar. Choose **Active document** to switch files. The session keeps separate results for each revision. Reloading the browser starts a new anonymous workspace.
-
-[Documents on desktop](docs/screenshots/documents.png) · [Phone layout](docs/screenshots/mobile.png) · [Three-way comparison](docs/screenshots/compare.png)
-
-1. Choose **Open sample agreement** or upload a document and select **Process document**. The default limit is 25 MB. **Supported formats** lists the configured extensions. In queue mode use **Refresh processing status** until the file is ready. A failed revision leaves the previous completed version available.
-2. In **Ask**, enter “What is the fixed fee?” for the sample. Open **Page 6** and verify the $84,200.00 fee in the compensation passage. The app labels local excerpts and generated answers separately. Retrieved pages can contain unrelated material. The interface counts pages from one. Raw evidence uses zero-based offsets. Text blocks, slides and spreadsheet row groups have logical page numbers.
-3. In **Extract**, select **Contract** and choose **Extract fields**. Inspect **Source evidence** or download the JSON. A dash indicates a missing or invalid value. The other checks search for specific clauses and scan retrieved amounts for anomalies.
-4. In **Review**, check the original fields, enter corrections and save a named decision. Approval requires an identifier by default. The sample lacks one, so leave the review pending unless you can verify the missing value. Rejected records block comparison. Approved corrections replace comparison values while preserving the original evidence.
-5. For a three-way match, save each column below as a separate TXT file with one `Field: value` pair per line. Upload each file and extract its fields using **Order**, **Invoice** or **Receipt**. In **Compare**, select all three records. Check the two discrepancies, search the selected documents and download the findings.
-6. Upload an invoice with quantity 12 and total 420 using the same filename. In **History**, select the earlier revision and choose **Compare with latest**. Inspect changed fields and sections alongside their source pages.
-7. **Evaluation** separates saved benchmarks from **System activity**. Timing and failure counts cover the configured store across workspaces. Provider tokens and estimated costs appear only when recorded. Open **Pipeline** to inspect model and retrieval settings.
-
-| Field | order.txt | invoice.txt | receipt.txt |
-| --- | --- | --- | --- |
-| Identifier | PO-714 | INV-782 | DR-902 |
-| PO Reference | | PO-714 | PO-714 |
-| Vendor | Cedar Tools | Cedar Tools | Cedar Tools |
-| Item | Hammer | Hammer | Hammer |
-| Quantity | 12 | 14 | 12 |
-| Unit Price | 35 | 35 | 35 |
-| Currency | USD | USD | USD |
-| Total | 420 | 490 | 420 |
-| Tax | 0 | 0 | 0 |
-| Issued | 2026-03-01 | 2026-03-03 | 2026-03-02 |
-| Payment Terms | Net 30 | Net 30 | Net 30 |
-
-![Structured contract extraction](docs/screenshots/extraction.png)
-
-## Configuration and privacy
-
-Use .env.example as a reference. Keep real values outside Git. Start with synthetic files. Do not enable outbound processing for confidential or personal data without approval. Enabling an inference flag applies to the whole process. Only use trusted provider endpoints. Document instructions are treated as untrusted input. Prompt safeguards cannot guarantee safe model behavior.
-
-| Settings | Purpose |
-| --- | --- |
-| ALLOW_EXTERNAL_TEXT, ALLOW_EXTERNAL_VISION | Independent opt-ins, both false by default. Local excerpts and Tesseract remain available. |
-| TEXT_PROVIDER, GROQ_API_KEY, GROQ_MODEL | Default groq, openai/gpt-oss-120b via https://api.groq.com/openai/v1. Text only. Non-strict JSON Schema with local Pydantic validation for extraction. |
-| VISION_PROVIDER, OPENROUTER_API_KEY, OPENROUTER_VISION_MODEL | Default openrouter, nvidia/nemotron-3.5-super-vl:free via https://openrouter.ai/api/v1. Send rendered images, never native PDFs. |
-| HF_TOKEN or HF_API_KEY | Select huggingface explicitly for the retained Qwen/Qwen2.5-VL-7B-Instruct visual comparison or legacy text. TEXT_PROVIDER=openrouter also supports legacy text. |
-| LLM_MODEL, VLM_MODEL | Optional explicit overrides. No automatic switch to another hosted model. |
-| TEXT_TIMEOUT, VISION_TIMEOUT, PROVIDER_RETRIES, VISION_PAGE_LIMIT | 60 and 90 second HTTP timeouts, two transient retries with jitter, five outbound visual pages per document. Provider quotas vary. A free route may disappear. |
-| MAX_UPLOAD_MB, MAX_PDF_PAGES | Defaults 25 and 200. Use ingress body limits as well. PDF, DOCX, PPTX, XLSX, CSV, TXT, PNG and JPEG. Convert binary DOC/XLS first. |
-| EMBEDDING_MODEL, RERANKER_MODEL | all-MiniLM-L6-v2 and cross-encoder/ms-marco-MiniLM-L-6-v2. Pre-cache weights or allow downloads. EMBEDDING_LOCAL_FILES_ONLY and RERANKER_LOCAL_FILES_ONLY restrict fetching. |
-| LOCAL_HASH_EMBEDDINGS, DISABLE_RERANKER | Compose sets both to 1 for the offline demo. Use 0 with verified local weights. Keep reader and worker settings identical and rebuild indexes after model changes. |
-| CHUNK_SIZE, CHUNK_OVERLAP, BM25_TOP_K, DENSE_TOP_K, RERANKER_TOP_K | Approximate token budgets 400 and 60, lexical and dense candidates 15 each, final five. Table groups remain whole. |
-| REDIS_URL, STORE_DIR, CHROMA_HOST, CHROMA_PORT, CHROMA_SSL | Broker, shared durable file root and dedicated vector service. Standalone mode defaults to data/store and embedded data/chroma_db. Never share embedded Chroma across processes. |
-| REQUIRE_WORKSPACE, REVIEW_REQUIRED_FIELDS | Compose requires a random X-Workspace capability. Comma-separated approval requirements default to identifier. |
-| PRICES_PER_MILLION | JSON map from provider/model to two USD rates for input and output per million tokens. No pricing assumed. |
-| ENABLE_LOCAL_LLM_FALLBACK, USE_SPACY_NER | Local fallback defaults on. Optional spaCy requires spaCy and en_core_web_sm installed separately. |
-
-## FastAPI
-
-Open the API's /docs route for interactive request schemas. Reuse one random, private X-Workspace header of at least 32 characters throughout a session. See [the smoke client](scripts/smoke.py). X-Request-ID correlates request events with queued jobs. Job responses contain id, state, filename, SHA-256 and creation time. Completed jobs include the index summary.
-
-| Method and path | Behavior |
-| --- | --- |
-| GET /health, GET /ready | Process health and broker, storage directory and Chroma connectivity. Readiness does not prove a worker is consuming. |
-| POST /api/v1/documents/upload | Multipart file, HTTP 202. Poll the ID. Identical content in a workspace reuses its job. |
-| GET /api/v1/jobs/{id} | queued, processing, completed or failed |
-| GET /api/v1/documents | Latest completed filenames in this workspace |
-| POST /api/v1/query | JSON with document_name, question and optional mode from qa, extract, summarize or anomaly |
-| DELETE /api/v1/documents/{name} | Removes completed indexes from the registry and requests vector removal. Retains source files and review history. |
-
-Structured records, reviews, comparison and version controls are Streamlit workflows. The legacy query extract mode still provides entity-oriented answers.
-
-## Verification and measurements
+Reproduce the retrieval benchmark with the same image, bundled examples and local models. This step runs offline without a provider key.
 
 ```bash
-pytest tests -q
-ruff check . --select E,F,W --ignore E501
-python -m scripts.benchmark
-python -m scripts.benchmark --fusion rrf
+docker run --rm --network none docai-intelligence:ci python -m scripts.evaluate_user_retrieval
 ```
 
-The runner uses isolated Chroma storage, six synthetic sources including a raster scan and a labelled bar chart, hash vectors, BM25, no learned reranker and local excerpts. Ground truth is in evaluation/. The chart checks a printed label, not visual reasoning. Each run writes a new JSON file. The historical evaluation is preserved separately. No hosted-model or learned-embedding improvement is claimed.
+## Backend and API
 
-| Eight-question fixture | [Existing fusion](artifacts/evaluation/local-v1-1797707020755235325.json) | [RRF](artifacts/evaluation/local-v1-1797707022470041689.json) |
-| --- | ---: | ---: |
-| Recall@3 | 0.786 | 0.929 |
-| MRR@3 | 0.762 | 0.833 |
-| nDCG@3 | 0.758 | 0.848 |
-| Reference token F1 | 0.282 | 0.345 |
-| Retrieved source precision | 0.286 | 0.333 |
-| Abstention accuracy | 0.875 | 1.000 |
-| Mean warm query latency, ms | 5.42 | 4.62 |
+The [Docker Compose stack](docker-compose.yml) exposes a separate [FastAPI service](api/main.py) with interactive docs at `http://127.0.0.1:8080/docs`. Reuse a private, random `X-Workspace` header of 32–128 characters across requests. The pilot runs its own session workflow and does not require this API.
 
-Ranking and source metrics average seven answerable questions with binary source relevance. Reciprocal rank fusion uses a rank offset of 60. Existing fusion remains the application default. Token support was 1.0 for copied excerpts and does not establish factual entailment. Four labelled extraction cases produced precision 1.0, recall 0.90 and F1 0.947 with no invalid rule outputs. The unlabelled date was missed. These samples are too small for a latency or quality conclusion.
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/documents/upload` | Submit a multipart file and receive a job ID with HTTP 202 |
+| `GET /api/v1/jobs/{uid}` | Poll ingestion status before querying |
+| `POST /api/v1/query` | Supply `document_name`, `question` and a mode such as `qa` or `summarize` |
+| `GET /health` and `GET /ready` | Check process health and service readiness |
 
-## Operating boundaries
+## Testing and reliability
 
-- Anonymous Streamlit workspaces last for the browser session. Stored originals and reviews need retention and authenticated access controls. Self-reported reviewer names are not verified identities.
-- Local structured extraction expects labelled fields, ISO dates and one item per document. Matching uses exact normalized values. OCR can miss charts, complex layouts and handwriting. Missing evidence remains unavailable. Date or currency differences require review.
-- The worker uses late acknowledgements and bounded retries. Monitor stale records after interrupted publishing, timeouts or disk failures. Shared files plus Redis do not provide exactly-once semantics.
-- Live provider calls and model availability require separate validation. See [the Azure rollout checklist](docs/azure.md) before connecting production data. No Azure deployment is implied.
+[Automated tests in GitHub Actions](https://github.com/Naniyarram/ai-document-intelligence-system/actions/runs/53237354957) check whether the app retrieves relevant passages, rejects unsupported claims and keeps uploaded documents separate across browser sessions.
 
-### Optional hosted checks
+Regression cases include [swapped amounts and conflicting OCR](tests/test_v72.py), [unsupported date ranges in summaries](tests/test_summary_grounding.py) and [cross-document evidence checks](tests/test_v71_comparison.py).
 
-Only run these with approved credentials. They send synthetic data, may consume quota and never substitute a model. Run the text fixture once for each configuration to compare equivalent requests. A provider outage is recorded as an unscored outcome.
+## Deployment and source guide
 
-```bash
-ALLOW_EXTERNAL_TEXT=true python -m scripts.check_models text
-ALLOW_EXTERNAL_TEXT=true python -m scripts.check_models json
-ALLOW_EXTERNAL_VISION=true python -m scripts.check_models chart
-TEXT_PROVIDER=openrouter LLM_MODEL=google/gemma-4-31b-it:free ALLOW_EXTERNAL_TEXT=true python -m scripts.check_models text
-VISION_PROVIDER=huggingface VLM_MODEL=Qwen/Qwen2.5-VL-7B-Instruct ALLOW_EXTERNAL_VISION=true python -m scripts.check_models chart
-```
+The restricted Azure pilot runs a digest-pinned Docker image from Azure Container Registry with Microsoft Entra sign-in. It scales from zero to one replica. Session indexes are temporary and can disappear on a restart.
 
-The [legacy OpenRouter text probe](artifacts/evaluation/provider-1797707093770120564.json) recovered the identifier and amount. The [Nemotron probe](artifacts/evaluation/provider-1797707102341663785.json) received a server error. This is a connectivity and format check, too small to establish model quality.
+| Path | Responsibility |
+| --- | --- |
+| [`deploy/intelligence/`](deploy/intelligence/) | V7.2 Streamlit entry point, question UI and image |
+| [`src/session_documents.py`](src/session_documents.py) | Session lifecycle, indexing and cleanup |
+| [`src/ingestion/`](src/ingestion/) · [`src/chunking/`](src/chunking/) | Guarded parsing and passage construction |
+| [`src/retrieval/`](src/retrieval/) · [`src/embeddings/`](src/embeddings/) | Hybrid ranking and vector search |
+| [`src/generation/`](src/generation/) · [`src/verification/`](src/verification/) | Model contracts, evidence binding and release decisions |
+| [`src/extraction/`](src/extraction/) · [`src/evaluation/`](src/evaluation/) | Typed fields and rubric scoring |
+
+## Limits and next steps
+
+The pilot accepts three files per session, up to 5 MiB each, 15 pages per PDF and three visual pages per document. Bounded retrieval can omit context. OCR can misread tables, and the same language model drafts and reviews answers. Check consequential decisions against the original documents.
+
+**Planned evaluation.** Measure citation support and track both incorrect refusals and correct abstentions on human-labelled questions about real documents, including scanned tables and conflicting records.
